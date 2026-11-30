@@ -58,7 +58,7 @@ The server also reads env vars (`GENERATOR_CKPT`, `VOICE_MODEL`, `AUDIO_MODEL`, 
 | `POST /api/respond` | WAV body; `?stream=1` streams NDJSON stages (`heard`, `react`, `motion`, `done`) |
 | `POST /api/generate` | typed prompt → move |
 | `GET /api/idle` | a small idle move, picked by mood |
-| `POST /api/feedback`, `POST /api/clips` | thumbs and puppeteered clips |
+| `POST /api/feedback`, `POST /api/clips`, `POST /api/ratings` | thumbs, puppeteered clips, and rating/duel page votes |
 | `GET /api/mood`, `GET /api/listener`, `GET /api/health` | session mood, listener style, status |
 
 Pages: `/` is the viewer and talk UI, `/puppet.html` the puppeteering page. The static viewer alone (gallery, drop

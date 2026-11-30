@@ -127,11 +127,18 @@ answers as the text responder, so the only new part is audio for the written lin
   Whisper word error rate is above 0.35 are dropped as garbled, leaving 4,238 examples. The 676 tone-only examples
   keep their real CREMA-D audio.
 - *Training* (`scripts/audio_llm.py build` then `train`, on an HF Jobs A100, 46 min, about $3). The input is the
-  audio, the Whisper transcript, the tone line and up to two earlier lines; the target is the teacher's JSON answer.
-  LoRA rank 32 on the language model (80M trainable of 8.5B), audio encoder frozen, 2 epochs.
+  audio, the Whisper transcript and up to two earlier lines (no WavLM tone line); the target is the teacher's JSON
+  answer. LoRA rank 32 on the language model (80M trainable of 8.5B), audio encoder frozen, 2 epochs.
 - *v2*, the live version, writes the recipe right after the feeling, so the motion starts sooner, and 20% of its
-  training examples get one or two unrelated earlier lines with the answer unchanged, so it stops inventing links to
-  things said before.
+  training examples get one or two unrelated earlier lines with the answer unchanged (`--distract 0.2`), so it stops
+  inventing links to things said before.
+- *Conversational speech & multimodal DPO* (`scripts/conv_audio.py`, `scripts/audio_llm.py dpo_pairs` / `dpo`).
+  `scripts/conv_audio.py` adds real multi-turn conversational speech from **DailyTalk** (`eustlb/dailytalk` +
+  `keonlee9420/DailyTalk`, CC BY-SA 4.0, dialogues `conversation_id % 5 == 0` held out) and the **AMI Meeting Corpus**
+  (`edinburghcstr/ami`, CC BY 4.0, `test-*` held out), distilled with Kimi-K3 (`scripts/label_respond.py`) and merged
+  via `scripts/audio_llm.py build --sft ... --sft ...`. Preference pairs from human ratings (`scripts/dpo_from_ratings.py pairs`)
+  are paired with audio via `scripts/audio_llm.py dpo_pairs` and trained directly on Qwen2-Audio with adapter-toggled
+  single-GPU DPO (`scripts/audio_llm.py dpo`).
 
 | on the same held-out audio | tone test (real actors, flat sentences) | cloned test lines | + unrelated earlier lines |
 |---|---|---|---|

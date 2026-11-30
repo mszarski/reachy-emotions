@@ -34,9 +34,9 @@ Notes for a fresh Claude session picking up this project, written at the end of 
 - `deploy/Dockerfile.vllm` (base `vllm/vllm-openai:v0.30.0`) runs `deploy/start.sh`. `start.sh` starts
   `vllm serve` in FP8 for the audio responder, then `python3 -m rmr.server`.
 - **Responder:** audio-native, Qwen2-Audio-7B-Instruct fine-tune **v2** (`mszarski/reachy-voice:audio/student/v2`). It
-  hears the audio directly and also gets the Whisper transcript and the tone line.
+  hears the audio directly alongside the Whisper transcript and up to two earlier turns (no WavLM tone line in its prompt).
 - **Hearing:** Whisper-large-v3-turbo fp16 on GPU (`rmr/voice.py` `ASR_GPU`; Whisper-small is the CPU fallback), plus two
-  WavLM tone models (MSP-Podcast) with per-session `Calibration`.
+  WavLM tone models in fp16 on GPU (MSP-Podcast) with per-session `Calibration`, running concurrently with vLLM.
 - **Generator:** `hf://mszarski/reachy-motion-generator/generator_v2.pt` (21.8M-param flow-matching transformer).
 - **Reach:** `rmr/reach.py` Stewart IK on every frame, plus `MOTOR_LIMITS` from the URDF, so no pose needs a servo
   past its range. This fixed "neck pulling off the platform". The viewer has the same check (`StewartIK.feasible()`).
@@ -84,10 +84,7 @@ physical check.
 
 - **The old gallery Space `mszarski/reachy-mini-motions`** shows examples from earlier models. Regenerate them or retire
   the Space.
-- **The README architecture diagram** still describes the text path: Whisper-small and the GGUF student on llama.cpp.
-  The text path remains the default of `deploy/live_space.py` without `--audio-model`, but the live Space runs the audio
-  path (described further down in README.md and `docs/results/voice.md`). Worth tidying.
-- **`rmr/robot.py`** (the real-robot loop) is tested against the simulator only.
+- **`rmr/robot.py`** (the real-robot loop) is tested against the simulator and unit tests only.
 
 ## 3. Decisions and reasons
 
@@ -298,10 +295,10 @@ python -m rmr.server --voice-model mszarski/reachy-voice:student/v8-dpo \
 - Hearing: `rmr/voice.py`.
 - Live behaviour: `rmr/listen.py`, `rmr/react.py`, `rmr/mood.py`, `rmr/idle.py`, `rmr/feedback.py`.
 - Motion: `rmr/reach.py`, `rmr/generator/`.
-- Audio responder pipeline: `scripts/audio_llm.py` (bakeoff/build/train/answer/bench) and `scripts/clone_speech.py`
-  (voice/check).
+- Audio responder pipeline: `scripts/audio_llm.py` (`bakeoff`/`build`/`train`/`dpo_pairs`/`dpo`/`answer`/`bench`),
+  `scripts/conv_audio.py` (licence-clean DailyTalk CC BY-SA 4.0 + AMI CC BY 4.0 conversational turns), and
+  `scripts/clone_speech.py` (`voice`/`check`).
 - Evaluation: `scripts/eval_clean.py` and `scripts/eval_respond.py`.
-- Deployment: `deploy/start.sh`, `deploy/Dockerfile.vllm`.
+- Deployment: `deploy/start.sh`, `deploy/Dockerfile.vllm`, `deploy/live_space.py`, `deploy/hf_job.py`.
 - Viewer: `visualizer/src/app.js` and `visualizer/src/puppet_app.js`.
 - Results write-ups: `docs/results/voice.md`, `docs/results/listening.md`, `docs/results/generator.md`.
-- Issue tracking: the `bd` CLI (see CLAUDE.md).

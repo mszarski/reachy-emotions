@@ -15,3 +15,5 @@ Third-party material included here, all Apache-2.0:
   visualizer/src/StewartIK.js ports pollen-robotics/reachy_mini_rust_kinematics.
 - visualizer/examples/examples.json: includes 12 clips of pollen-robotics/reachy-mini-emotions-library
   (resampled to 25 Hz) for comparison with generated motions.
+- visualizer/assets/face_landmarker.task: Google MediaPipe Face Landmarker model bundle
+  (https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker, Apache-2.0).

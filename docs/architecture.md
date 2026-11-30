@@ -22,9 +22,9 @@ Four stages, each with one name used throughout:
  HEARING     Whisper ─► words                tone models (WavLM) ─► tone: feeling + arousal/valence/dominance
    │                                            └─ per-session calibration (mic and room levels)
    ▼
- RESPONDER   audio responder v2 (Qwen2-Audio-7B fine-tune, vLLM FP8): audio + transcript + tone line + the
+ RESPONDER   audio responder v2 (Qwen2-Audio-7B fine-tune, vLLM FP8): audio + transcript + the
    │           last two lines of the conversation, one call, streamed: {"feeling", "recipe", "response", "reading"}
-   │           (or the text responder: Qwen3-4B student v8-dpo, 8-bit GGUF on llama.cpp, no audio)
+   │           (or the text responder: Qwen3-4B student v8-dpo, 8-bit GGUF on llama.cpp, reading the tone line)
    │           (typed prompts skip hearing: a zero-shot LLM planner writes the recipe)
    │ ── the moment "feeling" is decoded: REACT (rmr/react.py) sends a short reaction move (~0.5-0.9 s)
    ▼
@@ -49,14 +49,14 @@ pause that follows enough speech, leans in while you talk, perks the antennas wh
 sway and an occasional glance. Its style (nod size, timing, lean, sway) is the one you picked in the duel ratings
 (see [training.md](training.md)).
 
-**Hearing** (`rmr/voice.py`). Whisper turns speech into words (large-v3-turbo on a GPU, small on a CPU). Two tone models (WavLM, trained on MSP-Podcast) read
+**Hearing** (`rmr/voice.py`). Whisper turns speech into words (large-v3-turbo on a GPU, small on a CPU). Two tone models (WavLM in fp16 on GPU, trained on MSP-Podcast) read
 the tone: a feeling (neutral, happy, sad, angry, surprised, ...) and three attributes, arousal, valence and dominance.
 The same voice reads differently on different microphones, so each session keeps running means and shifts its
 readings toward the levels the responder was trained on (`Calibration`). The text responder never hears audio: it
 gets the words and one line of text with the tone models' output ("Their voice sounds angry (confidence 61%). Arousal 0.68, valence
 0.31."). Each tone model is WavLM (a self-supervised speech encoder that captures pitch, energy, rate and voice quality,
 not words), attentive pooling over the utterance, and a small head: probabilities for 8 emotions, or scores for the
-three attributes. How much to trust that line is what the responder learns in training.
+three attributes. How much to trust that line is what the text responder learns in training.
 
 **The responder.** One model call turns what was heard into an answer: the feeling it reads, a one-sentence
 response ("Calm attention. You hold steady, ears relaxed, one slow nod"), the motion recipe, and a short reading of
@@ -64,12 +64,13 @@ the person. The server streams the answer: as soon as the feeling is out, a shor
 (`rmr/react.py`); as soon as the recipe is complete, the full motion is generated and sent; the reading arrives after.
 
 - **Audio responder** (`rmr/audio_responder.py`, live). A fine-tune of Qwen2-Audio-7B-Instruct (Apache-2.0) that hears
-  the recording itself, alongside the transcript and the tone line. It reads tone far better than the text path (91%
-  vs 42% on held-out actors). Served by vLLM in FP8 on the Space's L4 (`deploy/Dockerfile.vllm`), or in-process with
-  transformers. Whisper and the tone models still run for the transcript, the conversation memory and the mood.
+  the recording directly alongside the Whisper transcript and up to two earlier conversation turns (no WavLM tone line
+  in its prompt). It reads tone far better than the text path (91% vs 42% on held-out actors). Served by vLLM in FP8
+  on the Space's L4 (`deploy/Dockerfile.vllm`), or in-process with transformers. On the fast audio path, Whisper runs
+  first (~140 ms) and WavLM runs concurrently in the background while vLLM streams the reaction and recipe.
 - **Text responder** (`rmr/respond.py`, `Student`). A fine-tune of Qwen3-4B-Instruct (Apache-2.0) that only sees
-  text. Small enough for a laptop: an 8-bit GGUF on llama.cpp or Ollama, CPU is fine. The default of
-  `deploy/live_space.py` without `--audio-model`.
+  text (transcript + WavLM tone line + context). Small enough for a laptop: an 8-bit GGUF on llama.cpp or Ollama, CPU
+  is fine. The default of `deploy/live_space.py` without `--audio-model`.
 
 For typed prompts, a zero-shot open LLM (`rmr/planner/`) writes the recipe instead.
 
@@ -92,12 +93,12 @@ browser viewer has the same IK (checked against the SDK's to 1e-9 rad) and holds
 **Mood** (`rmr/mood.py`). Each session keeps a valence/arousal mood that moves toward each feeling read and decays
 with a 90 s half-life. It biases the listener's style and picks the idle moves (`rmr/idle.py`).
 
-**Feedback** (`rmr/feedback.py`). Thumbs up/down on any answer, and clips recorded on the puppeteering page
+**Feedback** (`rmr/feedback.py`). Thumbs up/down on any answer, standalone rating/duel votes (`POST /api/ratings`), and clips recorded on the puppeteering page
 (`visualizer/puppet.html`: your face drives the head and antennas through MediaPipe), are pushed to the private
 dataset `mszarski/reachy-feedback` for the next round of training.
 
 **Around it.** `rmr/server.py` serves the viewer and the API (`/api/respond` for speech, `/api/generate` for
-typed prompts, `/api/idle` for small idle moves when the room is quiet, `/api/feedback`, `/api/clips`, `/api/mood`). `rmr/robot.py` runs the same loop on a
+typed prompts, `/api/idle` for small idle moves when the room is quiet, `/api/feedback`, `/api/clips`, `/api/ratings`, `/api/mood`). `rmr/robot.py` runs the same loop on a
 Reachy Mini: the robot's microphone, the listener on board, the models on the server. `deploy/live_space.py`
 deploys everything to a private Hugging Face Space on an L4 GPU that sleeps when idle.
 

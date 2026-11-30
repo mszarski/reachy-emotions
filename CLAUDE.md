@@ -95,7 +95,8 @@ Infra gotchas:
   The right antenna droops with negative angles, the left with positive.
 - 25 Hz everywhere (`rmr.motion.FPS`). Library clips are ~100 Hz and must be resampled on their `time` array.
 - `data/teacher/val.jsonl` and the held-out emotions are evaluation only: never train on them. The same goes for the
-  18 held-out CREMA-D actors and the test lines used for responder scores.
+  18 held-out CREMA-D actors (`actor % 5 == 0`), held-out DailyTalk dialogues (`conversation_id % 5 == 0`), AMI `test-*`
+  meetings, and the test lines used for responder scores.
 - Hugging Face and GPU-dependent work: put downloads behind the `hf` extra and keep the core importable without torch.
 - Licence-clean by design: the default responder uses no MELD or other non-commercial data; Seamless Interaction
   (CC-BY-NC) is optional only. Keep NOTICE up to date for anything taken from the reference or Pollen.
@@ -131,16 +132,18 @@ gotchas already handled in `app.js`/`SceneManager.js`/`style.css`; keep them whe
   Success is the user's own ratings (duels, thumbs).
 - **No synthetic post-processing.** A tremor effect was removed at the user's request: "We should want the model to be
   better, not add synthetic changes after". Fix the model or data instead.
-- Audio responder: Qwen2-Audio-7B fine-tune with transcript + tone line in the input, served by vLLM FP8 on an L4
+- Audio responder: Qwen2-Audio-7B fine-tune hearing the audio directly + Whisper transcript + up to two earlier lines
+  (no WavLM tone line in its prompt; WavLM fp16 runs concurrently with vLLM for mood/UI), served by vLLM FP8 on an L4
   (bf16 didn't fit comfortably; FP8 kept accuracy). Voxtral-Mini-3B fine-tune got 38% vs 91% on tone; the
   transcript-free variant (v3, `--audio-no-transcript`) lost on cloned lines (p=0.035), the user said keep v2.
 - Hearing: Whisper-large-v3-turbo (better WER and faster than small); Voxtral-Realtime was neither more accurate nor
   faster. Text student: Q8_0 GGUF, not Q4 (physical fit 78% vs 70%). Text student labels come from Kimi-K3, then DPO
-  on the user's preference pairs (v8-dpo, user-preferred).
+  on the user's preference pairs (v8-dpo, user-preferred). Multimodal DPO for Qwen2-Audio lives in `scripts/audio_llm.py dpo`.
 - `END_OF_TURN = 0.7` s, not 0.6 (speech has natural 0.6 s gaps). Listener style x06 won the user's duel votes.
 - Training audio: written lines voiced by Chatterbox zero-shot cloning of the paired CREMA-D clip (training actors
-  only), drop lines with Whisper WER > 0.35; held-out actors are `actor % 5 == 0`. Plain TTS (e.g. Zonos) makes every
-  voice sound sad. MELD is out for licence reasons (`scripts/listen_meld.py` is evaluation/history only).
+  only, Whisper WER <= 0.35), plus real licence-clean conversational turns from DailyTalk (CC BY-SA 4.0,
+  `conversation_id % 5 != 0`) and AMI (CC BY 4.0, `train-*`, `scripts/conv_audio.py`). Plain TTS (e.g. Zonos) makes
+  every voice sound sad. MELD is out for licence reasons (`scripts/listen_meld.py` is evaluation/history only).
 - Other dead ends: planner grounding on real clips (`docs/results/planner_finetune.md`). Full table in HANDOFF.md.
 
 ## Working with the user
