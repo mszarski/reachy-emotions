@@ -25,7 +25,7 @@ sdk: docker
 app_port: 7860
 pinned: false
 license: apache-2.0
-short_description: Talk to Reachy Mini or type a prompt and watch it answer in 3D
+short_description: Talk to Reachy Mini and watch it listen and answer in 3D
 ---
 
 Hold the mic button (or tap Hands-free) and talk to Reachy Mini, or type what it should express, and watch it listen
