@@ -1,7 +1,7 @@
 import { SceneManager } from './SceneManager.js';
 import { RobotManager } from './RobotManager.js';
 import { Player } from './Player.js';
-import { Listener, FPS, dbfs, moodStyle } from './Listen.js';
+import { Listener, FPS, dbfs, downsample16k, moodStyle } from './Listen.js';
 import { LearnedHead } from './ListenModel.js';
 
 // Gallery of motions built by `python -m rmr.viewer` (examples/examples.json):
@@ -12,20 +12,23 @@ const $ = (id) => document.getElementById(id);
 let player, current = null, sample = 0;
 let listenerWeights = null;
 let MOOD = { valence: 0, arousal: 0 }, lastTurn = null;   // Reachy's mood (rmr.mood) and the last voice turn's id
-const SESSION = Math.random().toString(36).slice(2, 12);   // the server remembers this conversation's last lines     // learned listener (api/listener), if the server has one
+const SESSION = Math.random().toString(36).slice(2, 12);   // the server remembers this conversation's last lines
 const newListener = () => new Listener(1.0, listenerWeights ? new LearnedHead(listenerWeights) : null, moodStyle(MOOD));
 
 function status(msg, kind = '') { const s = $('status'); s.textContent = msg; s.className = kind; }
+
+function renderHeard(h) {
+    $('heard').textContent = h ? `“${h.text || '…'}” · sounds ${h.emotion} (${Math.round(100 * h.confidence)}%)` +
+        (h.arousal !== undefined ? ` · arousal ${h.arousal.toFixed(2)} · valence ${h.valence.toFixed(2)}` : '') : '';
+    $('heard-row').hidden = !h;
+}
 
 function show(entry) {
     current = entry; sample = 0; player.live = null;
     $('prompt').textContent = entry.prompt || '';
     $('recipe').textContent = entry.recipe || '—';
     $('idea').textContent = entry.idea || ''; $('idea-row').hidden = !entry.idea;
-    const h = entry.heard;
-    $('heard').textContent = h ? `“${h.text || '…'}” · sounds ${h.emotion} (${Math.round(100 * h.confidence)}%)` +
-        (h.arousal !== undefined ? ` · arousal ${h.arousal.toFixed(2)} · valence ${h.valence.toFixed(2)}` : '') : '';
-    $('heard-row').hidden = !h;
+    renderHeard(entry.heard);
     $('reading').textContent = entry.reading || ''; $('reading-row').hidden = !entry.reading;
     const t = entry.timing_ms;
     $('meta').textContent = t ? `generated live · ${t.listen !== undefined ? `listening ${t.listen} ms · ` : ''}planner ${t.planner} ms · generator ${t.generator} ms` : (entry.source || '');
@@ -75,12 +78,12 @@ async function loadGallery() {
     if (start) show(start);
 }
 
-// Voice: record while the button is held, encode 16 kHz mono WAV here, POST it to /api/respond.
+// Voice: record while the button is held, encode anti-aliased 16 kHz mono WAV here, POST it to /api/respond.
 function encodeWav(chunks, rate) {
     const n = chunks.reduce((s, c) => s + c.length, 0), x = new Float32Array(n);
     let o = 0; for (const c of chunks) { x.set(c, o); o += c.length; }
-    const step = rate / 16000, m = Math.floor(n / step), pcm = new Int16Array(m);
-    for (let i = 0; i < m; i++) { const v = Math.max(-1, Math.min(1, x[Math.floor(i * step)])); pcm[i] = v * 32767; }
+    const y = downsample16k(x, rate), pcm = new Int16Array(y.length);
+    for (let i = 0; i < y.length; i++) pcm[i] = Math.max(-1, Math.min(1, y[i])) * 32767;
     const buf = new ArrayBuffer(44 + pcm.length * 2), d = new DataView(buf);
     const w = (p, s) => [...s].forEach((ch, i) => d.setUint8(p + i, ch.charCodeAt(0)));
     w(0, 'RIFF'); d.setUint32(4, 36 + pcm.length * 2, true); w(8, 'WAVE'); w(12, 'fmt '); d.setUint32(16, 16, true);
@@ -90,10 +93,10 @@ function encodeWav(chunks, rate) {
     return new Blob([buf], { type: 'audio/wav' });
 }
 
-/** Send one turn of speech; the server answers in stages (heard, motion, done) as newline-delimited JSON, and the
- * robot starts moving at "motion", before the reading is written. Resolves with the motion's duration (s). */
-async function respondTo(wav, onMotion) {
-    const r = await fetch(`api/respond?stream=1&session=${SESSION}&n=${+$('n').value}&seed=${Math.floor(Math.random() * 1e6)}`,
+/** Send one turn of speech; the server answers in stages (heard, [react,] motion, done) as newline-delimited JSON, and
+ * the robot starts moving at "react" / "motion", before the reading is written. Resolves with the motion's duration (s). */
+async function respondTo(wav, onMotion, { n = 1, loop = $('loop').checked, onMood = null } = {}) {
+    const r = await fetch(`api/respond?stream=1&session=${SESSION}&n=${n}&seed=${Math.floor(Math.random() * 1e6)}`,
         { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: wav });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `server error ${r.status}`);
     const reader = r.body.getReader(), dec = new TextDecoder();
@@ -107,21 +110,27 @@ async function respondTo(wav, onMotion) {
             const part = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
             if (part.stage === 'error') throw new Error(part.detail);
             entry = { ...entry, ...part, timing_ms: { ...entry.timing_ms, ...part.timing_ms } };
-            if (part.stage === 'heard') status(`Heard “${part.heard.text || '…'}”. Thinking…`);
+            if (part.stage === 'heard') {
+                renderHeard(part.heard);
+                if (!entry.moves) status(`Heard “${part.heard.text || '…'}”. Thinking…`);
+            }
             if (part.stage === 'react') {          // the feeling is read: react now, glide into the answer later
                 onMotion?.(); player.live = null; player.loop = false;
                 player.load(part.moves[0], player.shown);
                 status(`Reads you as ${part.feeling}…`);
             }
-            if (part.stage === 'motion') player.loop = $('loop').checked;
-            if (part.stage === 'motion') { onMotion?.(); show(entry); status('Reading you…'); duration = player.duration(); }
+            if (part.stage === 'motion') {
+                player.loop = loop;
+                onMotion?.(); show(entry); status('Reading you…'); duration = player.duration();
+            }
             if (part.stage === 'done') {
-                if (part.mood) MOOD = part.mood;
+                if (part.mood) { MOOD = part.mood; onMood?.(MOOD); }
                 if (part.idea) { $('idea').textContent = part.idea; $('idea-row').hidden = false; }
                 if (part.turn) { lastTurn = part.turn; $('rate').hidden = false; $('rate').dataset.sent = ''; }
+                renderHeard(entry.heard);
                 $('reading').textContent = entry.reading || ''; $('reading-row').hidden = !entry.reading; status('');
                 const t = entry.timing_ms;
-                $('meta').textContent = `generated live · listening ${t.listen} ms · first motion ${t.first_motion} ms · total ${t.total} ms`;
+                $('meta').textContent = `generated live · listening ${t.listen ?? '—'} ms · first motion ${t.first_motion} ms · total ${t.total} ms`;
             }
         }
     }
@@ -152,7 +161,10 @@ async function openMic(onSamples) {
     const src = ctx.createMediaStreamSource(stream), node = ctx.createScriptProcessor(1024, 1, 1);
     node.onaudioprocess = (ev) => onSamples(new Float32Array(ev.inputBuffer.getChannelData(0)));
     src.connect(node); node.connect(ctx.destination);
-    return { rate: ctx.sampleRate, close: async () => { stream.getTracks().forEach((t) => t.stop()); await ctx.close(); } };
+    return {
+        rate: ctx.sampleRate,
+        close: async () => { node.disconnect(); src.disconnect(); stream.getTracks().forEach((t) => t.stop()); await ctx.close(); },
+    };
 }
 
 /** Feeds samples to a Listener at 25 Hz and drives the robot with its pose while `active()`. */
@@ -199,7 +211,7 @@ function enableTalk() {
         catch (err) { player.live = null; status(`Response failed: ${err.message}`, 'err'); }
         finally { stopIdle(); }
     };
-        const b = $('talk');
+    const b = $('talk');
     b.addEventListener('pointerdown', start); b.addEventListener('pointerup', stop); b.addEventListener('pointercancel', stop);
     b.addEventListener('contextmenu', (e) => e.preventDefault());        // no long-press menu on touch screens
     b.addEventListener('keydown', (e) => { if (e.key === ' ' && !e.repeat) start(e); });
@@ -210,7 +222,7 @@ function enableTalk() {
     const hf = $('handsfree');
     hf.onclick = async () => {
         if (free) {
-            clearInterval(free.idleTimer); await free.mic.close(); free = null; player.live = null; player.loop = true;
+            clearInterval(free.idleTimer); await free.mic.close(); free = null; player.live = null; player.loop = $('loop').checked;
             hf.classList.remove('on'); hf.textContent = '👂 Hands-free'; return status('');
         }
         try {
@@ -218,10 +230,11 @@ function enableTalk() {
             let total = 0, busyUntil = 0, feed = null, mic = null, idling = false;
             const busy = () => performance.now() < busyUntil;
             const onSamples = (x) => {
+                if (!mic || !feed) return;
                 ring.push([total, x]); total += x.length;
                 while (ring.length && total - ring[0][0] > 30 * mic.rate) ring.shift();
                 feed(x);
-                if (idling && lis.sinceVoice === 0) { idling = false; busyUntil = 0; player.loop = true; }   // you spoke: listen
+                if (idling && lis.sinceVoice === 0) { idling = false; busyUntil = 0; }   // you spoke: listen
                 const te = lis.turnEnd;
                 if (!te || busy()) return;
                 const hop = Math.round(mic.rate / FPS);
@@ -230,7 +243,7 @@ function enableTalk() {
                     .map(([s, b]) => b.subarray(Math.max(0, s0 - s), Math.min(b.length, s1 - s)));
                 idling = false; busyUntil = performance.now() + 120000;    // until the answer has been played
                 status('Listening to what you said and how you sound…');
-                respondTo(encodeWav(parts, mic.rate))
+                respondTo(encodeWav(parts, mic.rate), null, { n: 1, loop: false, onMood: (m) => { lis.style = moodStyle(m); } })
                     .then((d) => { busyUntil = performance.now() + 1000 * (d + 0.5); setTimeout(() => { if (free) status('Hands-free: just talk.'); }, 1000 * d); })
                     .catch((err) => { busyUntil = 0; status(`Response failed: ${err.message}`, 'err'); });
             };
@@ -248,7 +261,7 @@ function enableTalk() {
                     const m = await r.json();
                     player.live = null; player.load(m.moves[0], player.shown); player.loop = false; idling = true;
                     busyUntil = performance.now() + 1000 * (player.duration() + 0.3);
-                    setTimeout(() => { idling = false; player.loop = true; }, 1000 * (player.duration() + 0.3));
+                    setTimeout(() => { idling = false; }, 1000 * (player.duration() + 0.3));
                 } catch { /* idle is optional */ }
             }, 1000);
             free = { mic, idleTimer };
@@ -298,9 +311,11 @@ async function main() {
     $('scrub').oninput = (e) => player.seek(e.target.value / 1000);
     $('download').onclick = () => {
         if (!current) return;
+        const url = URL.createObjectURL(new Blob([JSON.stringify(current.moves[sample])], { type: 'application/json' }));
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([JSON.stringify(current.moves[sample])], { type: 'application/json' }));
+        a.href = url;
         a.download = `${(current.prompt || 'move').split('.')[0].replace(/\W+/g, '_')}_${sample + 1}.json`; a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
     const openFile = async (f) => {
         try { show(fromJSON(JSON.parse(await f.text()), f.name)); status(f.name, 'ok'); }

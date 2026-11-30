@@ -44,3 +44,11 @@ def test_limits_smoothing_and_unreachable_poses_hold():
     assert out["a"] == -50 and out["b"] == -50                          # clamped to the recipe limit
     assert out["held"]                                                  # out of reach -> the last good frame
     assert out["ant"][0] < 0 < out["ant"][1]                            # right droops negative, left positive
+
+
+def test_set_mirror_preserves_neutral_calibration():
+    out = _run("const r = new Retarget({ smooth: 0, mirror: true }); r.calibrate(face('y', 15));"
+               "r.setMirror(false);"
+               "console.log(JSON.stringify({ rest: r.frame(face('y', 15)), turned: r.frame(face('y', 25)) }));")
+    assert math.isclose(out["rest"]["yaw"], 0.0, abs_tol=1e-6)
+    assert math.isclose(out["turned"]["yaw"], 10.0, abs_tol=1e-6)

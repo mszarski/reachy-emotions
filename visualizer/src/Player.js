@@ -35,7 +35,11 @@ export class Player {
                 if (feasible(joints)) this.frames[i] = { head_pose: H.flat(), head_joints: joints, antennas_position: ant };
             }
         }
-        // an unreachable frame (NaN motor angle, or a motor past its range) holds the previous valid one
+        // an unreachable frame (NaN motor angle, or a motor past its range) holds the nearest valid one
+        if (this.frames.length && !feasible(this.frames[0].head_joints)) {
+            const firstOk = this.frames.find((f) => feasible(f.head_joints));
+            if (firstOk) this.frames[0] = firstOk;
+        }
         for (let i = 1; i < this.frames.length; i++) {
             if (!feasible(this.frames[i].head_joints)) this.frames[i] = this.frames[i - 1];
         }
@@ -80,7 +84,7 @@ export class Player {
 const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : 0.5 - 0.5 * Math.cos(Math.PI * x));
 
 /** Row-major 4x4 (16 numbers) -> quaternion [w, x, y, z] of its rotation. */
-function quat(m) {
+export function quat(m) {
     const [a, b, c, , d, e, f, , g, h, k] = m, tr = a + e + k;
     let q;
     if (tr > 0) { const s = 2 * Math.sqrt(tr + 1); q = [s / 4, (h - f) / s, (c - g) / s, (d - b) / s]; }
@@ -91,7 +95,7 @@ function quat(m) {
 }
 
 /** Blend two row-major head poses: slerp the rotation, lerp the position. Returns a 4x4 (array of rows). */
-function blendPose(A, B, w) {
+export function blendPose(A, B, w) {
     const qa = quat(A); let qb = quat(B);
     let dot = qa.reduce((s, x, i) => s + x * qb[i], 0);
     if (dot < 0) { qb = qb.map((x) => -x); dot = -dot; }

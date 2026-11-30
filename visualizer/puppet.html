@@ -18,9 +18,9 @@
   <div id="container"></div>
   <video id="cam" playsinline muted autoplay hidden></video>
   <aside id="panel">
-    <h1>Puppeteer Reachy</h1>
-    <p class="sub">Act out a feeling with your face and head; Reachy copies you. Record it, name it, and it becomes
-      training data for how Reachy moves. Your camera image stays on your phone: only the robot's motion is saved.</p>
+    <div class="head"><h1>Puppeteer Reachy</h1><a class="nav" href="index.html">← Talk &amp; gallery</a></div>
+    <p class="sub keep">Act out a feeling with your face and head; Reachy copies you. Your camera stays on your phone:
+      only the robot's motion is saved.</p>
     <div id="puppet">
       <div class="row">
         <button id="start" class="primary" type="button">📷 Start camera</button>
@@ -42,9 +42,8 @@
       </div>
     </div>
     <div id="status"></div>
-    <p class="sub">Tips: hold the phone at eye level, relax, tap "Reset neutral", then perform. Turn, nod, tilt and
-      raise or lower your head; raise or furrow your brows for the antennas. Up to 15 s per clip.
-      Face tracking: MediaPipe Face Landmarker (Apache-2.0).</p>
+    <p class="sub keep">Tips: hold the phone at eye level, relax, tap "Reset neutral", then perform (brows = antennas).
+      Up to 15 s per clip. Face tracking: MediaPipe Face Landmarker (Apache-2.0).</p>
   </aside>
   <script type="importmap">
   { "imports": {

@@ -8,10 +8,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 #container { position: fixed; inset: 0; }
 #panel { position: fixed; top: 16px; left: 16px; bottom: 16px; width: min(380px, calc(100vw - 32px)); overflow-y: auto;
   background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; backdrop-filter: blur(6px); }
-h1 { font-size: 18px; margin: 0 0 2px; }
+.head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 2px; }
+h1 { font-size: 18px; margin: 0; }
+.nav { color: var(--accent); font-size: 13px; text-decoration: none; white-space: nowrap; }
+.nav:hover { text-decoration: underline; }
 .sub { margin: 0 0 12px; color: var(--muted); }
 label { display: block; margin: 12px 0 4px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
-input[type=url], textarea, select { width: 100%; background: #0b0e12; color: var(--text); border: 1px solid var(--line);
+input[type=url], input[type=text], textarea, select { width: 100%; background: #0b0e12; color: var(--text); border: 1px solid var(--line);
   border-radius: 8px; padding: 8px 10px; font: inherit; }
 textarea { resize: vertical; }
 .row { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
@@ -50,7 +53,7 @@ button:disabled { opacity: .5; cursor: wait; }
   #panel { top: auto; left: 0; right: 0; bottom: 0; width: auto; height: 52vh; height: 52dvh; border-radius: 12px 12px 0 0;
     border-width: 1px 0 0; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain; }
-  h1 { font-size: 16px; } .sub { display: none; }
+  h1 { font-size: 16px; } .sub:not(.keep) { display: none; } .sub.keep { font-size: 12px; margin: 4px 0 8px; }
   input[type=url], input[type=text], textarea, select { font-size: 16px; }   /* iOS zooms into smaller inputs */
   #live .row { flex-wrap: wrap; }                                            /* two rows of two, nothing cut off */
   #live .row > * { flex: 1 1 calc(50% - 4px); min-width: 0; }

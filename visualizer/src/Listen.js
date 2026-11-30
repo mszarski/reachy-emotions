@@ -106,6 +106,7 @@ export class Listener {
             this.events.push([t, 'perk']);
         }
 
+        if (this.events.length > 500) this.events.splice(0, this.events.length - 500);
         const target = this.sinceVoice < ENGAGED ? 1 : 0;
         this.engaged += (target - this.engaged) * (1 - Math.exp(-dt / POSE_TAU));
         const p = {};
@@ -151,3 +152,29 @@ export class Listener {
 
 /** Mean-square of a block of samples -> dBFS (rmr.listen.loudness). */
 export const dbfs = (ms) => 10 * Math.log10(ms + 1e-10);
+
+/** Anti-aliased resampling to 16 kHz mono (Hann-windowed sinc low-pass at 7.2 kHz when downsampling). */
+export function downsample16k(x, rate) {
+    if (!x.length || Math.abs(rate - 16000) < 1) return x;
+    const step = rate / 16000, m = Math.floor(x.length / step), out = new Float32Array(m);
+    if (step < 1) {
+        for (let i = 0; i < m; i++) {
+            const p = i * step, j = Math.floor(p), f = p - j;
+            out[i] = (1 - f) * x[j] + f * x[Math.min(x.length - 1, j + 1)];
+        }
+        return out;
+    }
+    const fc = 0.45 / step, R = Math.ceil(3 * step), twoPiFc = 2 * Math.PI * fc;
+    for (let i = 0; i < m; i++) {
+        const c = i * step, k0 = Math.max(0, Math.ceil(c - R)), k1 = Math.min(x.length - 1, Math.floor(c + R));
+        let acc = 0, wsum = 0;
+        for (let k = k0; k <= k1; k++) {
+            const u = k - c, a = twoPiFc * u;
+            const sinc = Math.abs(a) < 1e-7 ? 1 : Math.sin(a) / a;
+            const w = sinc * 0.5 * (1 + Math.cos(Math.PI * u / (R + 1)));
+            acc += w * x[k]; wsum += w;
+        }
+        out[i] = wsum > 0 ? acc / wsum : 0;
+    }
+    return out;
+}

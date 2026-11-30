@@ -32,6 +32,7 @@ export class Retarget {
     }
 
     calibrate(m) { this.ref = m; this.out = null; }
+    setMirror(mirror) { this.mirror = mirror; this.out = null; }
 
     /** m: fromMediaPipe(...); shapes: {categoryName: score}. -> {pitch, roll, yaw, z, earR, earL}. */
     frame(m, shapes = {}) {
