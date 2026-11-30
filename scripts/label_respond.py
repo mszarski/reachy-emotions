@@ -23,14 +23,16 @@ MELD = {"neutral": "neutral", "joy": "happy", "sadness": "sad", "anger": "angry"
 
 
 def label_of(r):
-    """The human label: MELD's, or the feeling a synthetic line was written with (scripts/synth_heard.py)."""
-    return r.get("feeling") or MELD[r["meld_emotion"]]
+    """The human label: MELD's, DailyTalk's, or the feeling a synthetic line was written with; ``None`` if unlabelled."""
+    if r.get("feeling"):
+        return r["feeling"]
+    return MELD[r["meld_emotion"]] if "meld_emotion" in r else None
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--heard", required=True)
-    ap.add_argument("--teacher", default="Qwen/Qwen3-Next-80B-A3B-Instruct")
+    ap.add_argument("--teacher", default="moonshotai/Kimi-K3")
     ap.add_argument("--out", required=True)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--val", type=int, default=100)
@@ -68,7 +70,7 @@ def main():
     if a.hinted:
         hint_path = os.path.join(a.out, "labels_hinted.jsonl")
         hdone = {json.loads(l)["clip"] for l in open(hint_path)} if os.path.exists(hint_path) else set()
-        wrong = [r for r in rows if r["clip"] not in hdone and not (labels.get(r["clip"], {}).get("ok")
+        wrong = [r for r in rows if label_of(r) and r["clip"] not in hdone and not (labels.get(r["clip"], {}).get("ok")
                  and labels[r["clip"]].get("feeling") == label_of(r))]
 
         def label_hinted(r):
@@ -91,6 +93,10 @@ def main():
     keep, stats = [], {}
     for r in rows:
         t, want = labels.get(r["clip"]), label_of(r)
+        if want is None and t and t.get("ok") and t.get("feeling"):
+            want = t["feeling"]
+        if not want:
+            continue
         s = stats.setdefault(want, [0, 0, 0])
         s[0] += 1
         was_hinted = False

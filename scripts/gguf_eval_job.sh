@@ -1,6 +1,6 @@
 #!/bin/bash
 # Score a GGUF build of the voice student on a GPU job: llama.cpp's CUDA server + scripts/student_respond.py.
-#   hf jobs run --flavor l4x1 --secrets HF_TOKEN -e GGUF=gguf/v8-dpo/reachy-voice-4b-Q4_K_M.gguf -e OUT=gguf/v8-dpo/eval \
+#   hf jobs run --flavor l4x1 --secrets HF_TOKEN -e GGUF=gguf/v8-dpo/reachy-voice-4b-Q8_0.gguf -e OUT=gguf/v8-dpo/eval \
 #       ghcr.io/ggml-org/llama.cpp:server-cuda bash -c "$(cat scripts/gguf_eval_job.sh)"
 # Inputs: the clean evaluation sets (eval/lines.jsonl, eval/tone.jsonl in mszarski/reachy-voice); the code from the
 # job-code dataset (deploy/hf_job.py uploads it). Writes eval_{lines,tone}.jsonl and timing to mszarski/reachy-voice:$OUT.

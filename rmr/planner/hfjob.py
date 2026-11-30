@@ -40,7 +40,7 @@ PY
 }}
 trap upload EXIT
 nvidia-smi --query-gpu=name,memory.total --format=csv
-uv pip install --system -q {packages}
+uv pip install --system -q --extra-index-url https://download.pytorch.org/whl/cu128 {packages}
 hf download {data_repo} --repo-type dataset --local-dir /work
 cd /work/code && uv pip install --system -q --no-deps -e .
 mkdir -p /work/out

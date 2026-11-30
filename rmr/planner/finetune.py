@@ -107,16 +107,55 @@ def merge(base, adapter, out):
     print(f"merged {injected} LoRA layers (max weight change {delta:.2e}) -> {out}", flush=True)
 
 
+def _merge_adapter_dir(adapter_dir, out_dir):
+    """Merge a local PEFT ``adapter/`` folder (text or audio-LM) into ``out_dir`` once."""
+    import torch
+    from peft import PeftModel
+    from transformers import AutoConfig, AutoProcessor, AutoTokenizer
+
+    cfg = json.load(open(os.path.join(adapter_dir, "adapter_config.json")))
+    base = cfg["base_model_name_or_path"]
+    mtype = AutoConfig.from_pretrained(base).model_type
+    if mtype == "qwen2_audio":
+        from transformers import Qwen2AudioForConditionalGeneration as cls
+    elif mtype == "voxtral":
+        from transformers import VoxtralForConditionalGeneration as cls
+    else:
+        cls = lm_class(base)
+    m = PeftModel.from_pretrained(cls.from_pretrained(base, dtype=torch.bfloat16, device_map="cpu"), adapter_dir)
+    m = m.merge_and_unload()
+    os.makedirs(out_dir, exist_ok=True)
+    m.save_pretrained(out_dir, safe_serialization=True)
+    try:
+        AutoProcessor.from_pretrained(adapter_dir).save_pretrained(out_dir)
+    except Exception:
+        AutoTokenizer.from_pretrained(adapter_dir).save_pretrained(out_dir)
+    return out_dir
+
+
 def resolve(path):
-    """A merged model directory, or a Hub repo id holding one under ``merged/`` (as ``hfjob`` uploads it);
-    ``repo:sub/dir`` points at ``sub/dir/merged`` inside the repo."""
+    """A merged model directory, an ``adapter/`` directory, or a Hub ``repo[:sub/dir]`` holding ``merged/`` or
+    ``adapter/`` (merged on the fly into ``~/.cache/rmr/merged`` when only the adapter was pushed, per docs/hub.md)."""
     if os.path.isdir(path):
+        if os.path.exists(os.path.join(path, "adapter_config.json")):
+            import hashlib
+            cache = os.path.expanduser(f"~/.cache/rmr/merged/{hashlib.sha1(os.path.abspath(path).encode()).hexdigest()[:12]}")
+            return cache if os.path.exists(os.path.join(cache, "config.json")) else _merge_adapter_dir(path, cache)
         return path
     from huggingface_hub import snapshot_download
 
     repo, _, sub = path.partition(":")
-    sub = f"{sub.strip('/')}/merged" if sub else "merged"
-    return os.path.join(snapshot_download(repo, allow_patterns=[f"{sub}/*"]), sub)
+    prefix = f"{sub.strip('/')}/" if sub else ""
+    root = snapshot_download(repo, allow_patterns=[f"{prefix}merged/*", f"{prefix}adapter/*"])
+    merged_dir = os.path.join(root, f"{prefix}merged")
+    if os.path.exists(os.path.join(merged_dir, "config.json")):
+        return merged_dir
+    adapter_dir = os.path.join(root, f"{prefix}adapter")
+    if os.path.exists(os.path.join(adapter_dir, "adapter_config.json")):
+        slug = (repo + "__" + sub).strip("_").replace("/", "__")
+        cache = os.path.expanduser(f"~/.cache/rmr/merged/{slug}")
+        return cache if os.path.exists(os.path.join(cache, "config.json")) else _merge_adapter_dir(adapter_dir, cache)
+    return merged_dir
 
 
 class Planner:

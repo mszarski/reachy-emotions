@@ -8,11 +8,12 @@ export PYTHONUNBUFFERED=1 HF_HUB_DISABLE_PROGRESS_BARS=1
 pip install -q soundfile pyarrow scipy "reachy-mini-rust-kinematics>=1.0.3"
 hf download mszarski/reachy-planner-sft --repo-type dataset --include "code/*" --local-dir /w
 cd /w/code && pip install -q --no-deps -e .
-hf download mszarski/reachy-voice --include "audio/student/v1/merged/*" --local-dir /w
+MODEL_SUB=${MODEL_SUB:-audio/student/v2/merged}
+hf download mszarski/reachy-voice --include "$MODEL_SUB/*" --local-dir /w
 hf download mszarski/reachy-voice eval/tone.jsonl eval/lines.jsonl --local-dir /w
 hf download mszarski/reachy-voice --include "audio/voiced/eval_lines/*.wav" --local-dir /w
 mkdir -p /w/out
-vllm serve /w/audio/student/v1/merged --served-model-name reachy-audio --quantization ${QUANT:-fp8} \
+vllm serve "/w/$MODEL_SUB" --served-model-name reachy-audio --quantization ${QUANT:-fp8} \
     --max-model-len 4096 --gpu-memory-utilization ${GPU_UTIL:-0.6} --limit-mm-per-prompt '{"audio": 1}' \
     --port 8000 > /w/out/vllm.log 2>&1 &
 pid=$!

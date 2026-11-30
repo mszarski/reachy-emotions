@@ -22,9 +22,15 @@ def _moves(a):
     if getattr(a, "clips", None):
         import glob
 
+        raw_clips = []
         for path in sorted(glob.glob(os.path.join(a.clips, "*.json"))):
             rec = json.load(open(path))
-            moves.append((f"puppet_{rec['label'].replace(' ', '_')}_{rec['id']}", rec["move"]))
+            if "move" in rec:
+                name = f"puppet_{rec.get('label', 'clip').replace(' ', '_')}_{rec.get('id', os.path.basename(path)[:-5])}"
+                raw_clips.append((name, rec["move"]))
+            elif "set_target_data" in rec:
+                raw_clips.append((f"puppet_{os.path.basename(path)[:-5]}", rec))
+        moves += library._project(raw_clips, project=True)
     if a.dances:
         moves += library.dances()
         if not held:                 # dances only: hold out a few dances instead
@@ -46,8 +52,8 @@ def main():
     ap.add_argument("--bs", type=int, default=16)
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--seeds", type=int, default=3)
-    ap.add_argument("--simplify", type=float, default=0.0,
-                    help="train: share of samples conditioned on a simplified plan (energy carries the detail)")
+    ap.add_argument("--simplify", type=float, default=1.0,
+                    help="train: share of samples conditioned on a simplified plan (v2 default: 1.0; 0.0 = v1)")
     ap.add_argument("--recipes", help="sample: JSON {prompt: recipe}")
     ap.add_argument("--out", default="runs/samples")
     a = ap.parse_args()

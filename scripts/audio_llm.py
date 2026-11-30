@@ -158,52 +158,103 @@ def bakeoff(a):
 from rmr.audio_responder import AUDIO_SYSTEM, conversation, user_text  # noqa: E402,F401  (shared with serving)
 
 
+def resolve_audio_map(specs, voiced=""):
+    """Map audio spec strings (``crema:<file>``, ``dailytalk:<shard>:<k>``, ``ami:<shard>:<id>``, or ``<clip>.wav``)
+    to 16 kHz mono float32 waveforms."""
+    from rmr.voice import load_audio
+
+    sys.path.insert(0, os.path.dirname(__file__))
+    from conv_audio import ami_audio, dailytalk_audio
+
+    out = {}
+    crema_names = [s[6:] for s in specs if s.startswith("crema:")]
+    if crema_names:
+        for k, v in crema_audio(crema_names).items():
+            out["crema:" + k] = v
+    dt_specs = [s for s in specs if s.startswith("dailytalk:")]
+    if dt_specs:
+        out.update(dailytalk_audio(dt_specs))
+    ami_specs = [s for s in specs if s.startswith("ami:")]
+    if ami_specs:
+        out.update(ami_audio(ami_specs))
+    for s in specs:
+        if s not in out and not s.startswith(("crema:", "dailytalk:", "ami:")):
+            p = s if os.path.isabs(s) and os.path.exists(s) else os.path.join(voiced, s)
+            out[s] = load_audio(open(p, "rb").read())
+    return out
+
+
+def _audio_spec_for_row(r, voiced=""):
+    if r.get("audio") and str(r["audio"]).startswith(("crema:", "dailytalk:", "ami:")):
+        return r["audio"]
+    if voiced and os.path.exists(os.path.join(voiced, r["clip"] + ".wav")):
+        return r["clip"] + ".wav"
+    if r.get("tone"):
+        return "crema:" + r["tone"]
+    raise KeyError(f"no audio source for row {r.get('clip')!r}")
+
+
 def build(a):
     import random
 
-    heard = {json.loads(x)["clip"]: json.loads(x) for x in open(a.heard)}
+    sft_dirs = a.sft if isinstance(a.sft, list) else [a.sft]
+    heard_files = a.heard if isinstance(a.heard, list) else [a.heard]
+    heard = {}
+    for hp in heard_files:
+        for x in open(hp):
+            d = json.loads(x)
+            heard[d["clip"]] = d
     order = a.order.split(",")
     rng = random.Random(0)
-    pool = [h["text"] for h in heard.values() if not h["clip"].startswith("t_")]
+    pool = [h["text"] for h in heard.values() if not h["clip"].startswith("t_") and h.get("text")]
     bad = set()
-    check = os.path.join(a.voiced, "check.jsonl")
-    if os.path.exists(check):
-        bad = {r["clip"] for r in map(json.loads, open(check)) if r["wer"] > a.max_wer}
+    if a.voiced:
+        check = os.path.join(a.voiced, "check.jsonl")
+        if os.path.exists(check):
+            bad = {r["clip"] for r in map(json.loads, open(check)) if r["wer"] > a.max_wer}
     os.makedirs(a.out, exist_ok=True)
     for split in ("train", "val"):
         rows, skipped = [], Counter()
-        for r in map(json.loads, open(os.path.join(a.sft, f"{split}.jsonl"))):
-            h = heard[r["clip"]]
-            if r["clip"].startswith("t_"):
-                audio = "crema:" + h["tone"]
-            elif os.path.exists(os.path.join(a.voiced, r["clip"] + ".wav")) and r["clip"] not in bad:
-                audio = r["clip"] + ".wav"
-            else:
-                skipped["unvoiced" if r["clip"] not in bad else "garbled"] += 1
+        for sdir in sft_dirs:
+            sp_path = os.path.join(sdir, f"{split}.jsonl")
+            if not os.path.exists(sp_path):
                 continue
-            ans = json.loads(r["messages"][-1]["content"])
-            context = h.get("context") or []
-            if not context and split == "train" and rng.random() < a.distract:
-                context = rng.sample(pool, rng.choice([1, 2]))    # unrelated earlier lines: the answer must not change
-            rows.append({"clip": r["clip"], "label": r["label"], "audio": audio, "text": h["text"],
-                         "context": context, "answer": json.dumps({k: ans[k] for k in order}),
-                         **({"no_transcript": True} if a.no_transcript else {})})
+            for r in map(json.loads, open(sp_path)):
+                h = heard.get(r["clip"])
+                if not h:
+                    skipped["missing_heard"] += 1
+                    continue
+                if h.get("audio") and str(h["audio"]).startswith(("crema:", "dailytalk:", "ami:")):
+                    audio = h["audio"]
+                elif r["clip"].startswith("t_"):
+                    audio = "crema:" + h["tone"]
+                elif a.voiced and os.path.exists(os.path.join(a.voiced, r["clip"] + ".wav")) and r["clip"] not in bad:
+                    audio = r["clip"] + ".wav"
+                else:
+                    skipped["unvoiced" if r["clip"] not in bad else "garbled"] += 1
+                    continue
+                ans = json.loads(r["messages"][-1]["content"])
+                context = h.get("context") or []
+                if not context and split == "train" and pool and rng.random() < a.distract:
+                    context = rng.sample(pool, min(len(pool), rng.choice([1, 2])))
+                rows.append({"clip": r["clip"], "label": r["label"], "audio": audio, "text": h["text"],
+                             "context": context, "answer": json.dumps({k: ans[k] for k in order}),
+                             **({"no_transcript": True} if a.no_transcript else {})})
+        if split == "train":
+            rng.shuffle(rows)
         with open(os.path.join(a.out, f"{split}.jsonl"), "w") as f:
             f.writelines(json.dumps(x) + "\n" for x in rows)
-        print(f"{split}: {len(rows)} examples ({Counter(x['audio'].startswith('crema:') for x in rows)[True]} real "
-              f"CREMA-D), skipped {dict(skipped)}")
+        real_n = sum(x["audio"].startswith(("crema:", "dailytalk:", "ami:")) for x in rows)
+        print(f"{split}: {len(rows)} examples ({real_n} real human audio), skipped {dict(skipped)}")
 
 
 class AudioRows:
-    """Manifest rows with their waveforms (CREMA-D by name, voicings from ``voiced``), resampled to 16 kHz."""
+    """Manifest rows with their waveforms (CREMA-D, DailyTalk, AMI, or voicings from ``voiced``), at 16 kHz."""
 
-    def __init__(self, path, voiced):
-        from rmr.voice import load_audio
-
+    def __init__(self, path, voiced=""):
         self.rows = [json.loads(x) for x in open(path)]
-        crema = crema_audio([r["audio"][6:] for r in self.rows if r["audio"].startswith("crema:")])
-        self.wav = [crema[r["audio"][6:]] if r["audio"].startswith("crema:") else
-                    load_audio(open(os.path.join(voiced, r["audio"]), "rb").read()) for r in self.rows]
+        wav_map = resolve_audio_map([r["audio"] for r in self.rows], voiced=voiced)
+        self.wav = [wav_map[r["audio"]] for r in self.rows]
 
     def __len__(self):
         return len(self.rows)
@@ -258,21 +309,37 @@ def collate_fn(proc):
     return collate
 
 
+def _save_adapter_and_cleanup(model, proc, out_dir, merge_out=True):
+    import glob
+    import shutil
+
+    model.save_pretrained(os.path.join(out_dir, "adapter"))
+    proc.save_pretrained(os.path.join(out_dir, "adapter"))
+    for ck in glob.glob(os.path.join(out_dir, "checkpoint-*")):
+        shutil.rmtree(ck, ignore_errors=True)
+    if merge_out:
+        merged = model.merge_and_unload()
+        merged.save_pretrained(os.path.join(out_dir, "merged"))
+        proc.save_pretrained(os.path.join(out_dir, "merged"))
+
+
 def train(a):
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoProcessor, Qwen2AudioForConditionalGeneration, Trainer, TrainingArguments
 
     from rmr.audio_responder import family
+    from rmr.planner.finetune import resolve
 
-    proc = AutoProcessor.from_pretrained(a.model)
+    model_path = resolve(a.model) if ":" in a.model else a.model
+    proc = AutoProcessor.from_pretrained(model_path)
     gpu = torch.cuda.is_available()
-    fam = family(a.model)
+    fam = family(model_path)
     if fam == "voxtral":
         from transformers import VoxtralForConditionalGeneration as cls
     else:
         cls = Qwen2AudioForConditionalGeneration
-    model = cls.from_pretrained(a.model, dtype=torch.bfloat16 if gpu else torch.float32)
+    model = cls.from_pretrained(model_path, dtype=torch.bfloat16 if gpu else torch.float32)
     model.config.use_cache = False
     targets = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
     if a.encoder_lora:           # also adapt the audio encoder (a model that does not hear tone yet must learn to)
@@ -288,7 +355,7 @@ def train(a):
                              gradient_accumulation_steps=a.grad_accum, num_train_epochs=a.epochs, max_steps=a.max_steps,
                              learning_rate=a.lr, lr_scheduler_type="cosine", warmup_steps=8, bf16=gpu, use_cpu=not gpu,
                              logging_steps=5, eval_strategy="steps", eval_steps=a.eval_steps, save_strategy="steps",
-                             save_steps=a.eval_steps, save_total_limit=2, load_best_model_at_end=True,
+                             save_steps=a.eval_steps, save_total_limit=1, load_best_model_at_end=True,
                              metric_for_best_model="eval_loss", greater_is_better=False, remove_unused_columns=False,
                              gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
                              dataloader_num_workers=0, report_to=[])
@@ -298,9 +365,138 @@ def train(a):
     trainer.train()
     print(f"best checkpoint {trainer.state.best_model_checkpoint} (eval_loss {trainer.state.best_metric:.4f}) in "
           f"{(time.time() - t0) / 60:.1f} min", flush=True)
-    merged = model.merge_and_unload()
-    merged.save_pretrained(os.path.join(a.out, "merged"))
-    proc.save_pretrained(os.path.join(a.out, "merged"))
+    _save_adapter_and_cleanup(model, proc, a.out, merge_out=not a.no_merge)
+
+
+def seq_logp(logits, labels):
+    """Sum of token log-probabilities over non-masked (``labels != -100``) completion tokens -> ``(B,)``."""
+    import torch.nn.functional as F
+
+    shift_logits = logits[:, :-1, :].float()
+    shift_labels = labels[:, 1:]
+    mask = shift_labels != -100
+    safe = shift_labels.clamp(min=0)
+    tok_lp = F.log_softmax(shift_logits, dim=-1).gather(-1, safe.unsqueeze(-1)).squeeze(-1)
+    return (tok_lp * mask).sum(dim=-1)
+
+
+def dpo_loss(pi_w, pi_l, ref_w, ref_l, beta=0.1):
+    """Rafailov et al. DPO objective + implicit reward accuracy."""
+    import torch.nn.functional as F
+
+    margins = beta * ((pi_w - ref_w) - (pi_l - ref_l))
+    return -F.logsigmoid(margins).mean(), (margins > 0).float().mean()
+
+
+def dpo_pairs(a):
+    """Pair text preference rows (from ``scripts/dpo_from_ratings.py pairs``) with their audio for multimodal DPO."""
+    heard = {}
+    for hp in (a.heard if isinstance(a.heard, list) else [a.heard]):
+        for line in open(hp):
+            d = json.loads(line)
+            heard[d["clip"]] = d
+    bad = set()
+    if a.voiced:
+        check = os.path.join(a.voiced, "check.jsonl")
+        if os.path.exists(check):
+            bad = {r["clip"] for r in map(json.loads, open(check)) if r["wer"] > a.max_wer}
+    order = a.order.split(",")
+    out, skipped = [], Counter()
+    for line in open(a.dpo):
+        r = json.loads(line)
+        cid = r["clip"]
+        h = heard.get(cid)
+        if not h:
+            skipped["missing_heard"] += 1
+            continue
+        if h.get("audio") and str(h["audio"]).startswith(("crema:", "dailytalk:", "ami:")):
+            audio = h["audio"]
+        elif cid.startswith("t_"):
+            audio = "crema:" + h["tone"]
+        elif a.voiced and os.path.exists(os.path.join(a.voiced, cid + ".wav")) and cid not in bad:
+            audio = cid + ".wav"
+        else:
+            skipped["unvoiced" if cid not in bad else "garbled"] += 1
+            continue
+        ch = json.loads(r["chosen"][-1]["content"])
+        rj = json.loads(r["rejected"][-1]["content"])
+        out.append({"clip": cid, "audio": audio, "text": h["text"], "context": h.get("context") or [],
+                    "chosen": json.dumps({k: ch[k] for k in order}),
+                    "rejected": json.dumps({k: rj[k] for k in order})})
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    with open(a.out, "w") as f:
+        f.writelines(json.dumps(x) + "\n" for x in out)
+    print(f"{len(out)} audio preference pairs (skipped {dict(skipped)}) -> {a.out}", flush=True)
+
+
+def dpo(a):
+    """Preference-tune Qwen2-Audio on audio preference pairs using adapter-toggled reference log-probs (fits 1x L4)."""
+    import random
+
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoProcessor, Qwen2AudioForConditionalGeneration, get_cosine_schedule_with_warmup
+
+    from rmr.planner.finetune import resolve
+
+    path = resolve(a.model) if (":" in a.model or not os.path.isdir(a.model)) else a.model
+    gpu = torch.cuda.is_available()
+    dev = "cuda" if gpu else "cpu"
+    dt = torch.bfloat16 if gpu else torch.float32
+    proc = AutoProcessor.from_pretrained(path)
+    base = Qwen2AudioForConditionalGeneration.from_pretrained(path, dtype=dt).to(dev)
+    base.config.use_cache = False
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    targets = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+    model = get_peft_model(base, LoraConfig(r=a.r, lora_alpha=2 * a.r, lora_dropout=0.0, target_modules=targets,
+                                            task_type="CAUSAL_LM"))
+    model.print_trainable_parameters()
+
+    ds = AudioRows(a.data, a.voiced)
+    collate = collate_fn(proc)
+    indices = list(range(len(ds)))
+    rng = random.Random(0)
+    steps_per_epoch = max(1, (len(ds) + a.bs - 1) // a.bs)
+    total_opt_steps = max(1, int(round(a.epochs * steps_per_epoch / a.grad_accum)))
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=a.lr, weight_decay=0.01)
+    sched = get_cosine_schedule_with_warmup(opt, num_warmup_steps=max(1, int(0.1 * total_opt_steps)),
+                                            num_training_steps=total_opt_steps)
+
+    def batch_enc(items, field):
+        enc = collate([{**it, "answer": it[field]} for it in items]).to(dev)
+        enc["input_features"] = enc["input_features"].to(dt)
+        return enc
+
+    os.makedirs(a.out, exist_ok=True)
+    step, opt_step, losses, accs = 0, 0, [], []
+    model.train()
+    for ep in range(int(round(a.epochs))):
+        rng.shuffle(indices)
+        for i in range(0, len(indices), a.bs):
+            items = [ds[j] for j in indices[i:i + a.bs]]
+            enc_w, enc_l = batch_enc(items, "chosen"), batch_enc(items, "rejected")
+            lab_w, lab_l = enc_w.pop("labels"), enc_l.pop("labels")
+            with model.disable_adapter(), torch.no_grad():
+                ref_w = seq_logp(model(**enc_w).logits, lab_w)
+                ref_l = seq_logp(model(**enc_l).logits, lab_l)
+            pi_w = seq_logp(model(**enc_w).logits, lab_w)
+            pi_l = seq_logp(model(**enc_l).logits, lab_l)
+            loss, acc = dpo_loss(pi_w, pi_l, ref_w, ref_l, beta=a.beta)
+            (loss / a.grad_accum).backward()
+            losses.append(float(loss.detach()))
+            accs.append(float(acc.detach()))
+            step += 1
+            if step % a.grad_accum == 0 or i + a.bs >= len(indices):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                opt_step += 1
+                if opt_step % 5 == 0 or opt_step == total_opt_steps:
+                    print(f"ep {ep + 1} step {opt_step}/{total_opt_steps} loss {sum(losses[-5:]) / len(losses[-5:]):.4f} "
+                          f"pref_acc {sum(accs[-5:]) / len(accs[-5:]):.1%}", flush=True)
+    _save_adapter_and_cleanup(model, proc, a.out, merge_out=not a.no_merge)
+    print(f"saved DPO model -> {a.out}", flush=True)
 
 
 def answer(a):
@@ -308,8 +504,9 @@ def answer(a):
     from transformers import AutoProcessor, Qwen2AudioForConditionalGeneration
 
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from rmr.audio_responder import family, voxtral_inputs
+    from rmr.planner.finetune import resolve
     from rmr.planner.llm import parse_json
-    from rmr.voice import load_audio
 
     rows = [json.loads(x) for x in open(a.heard)]
     if a.no_transcript:
@@ -318,22 +515,20 @@ def answer(a):
         import random
         rng = random.Random(1)
         rows = [{**r, "context": rng.sample([x["text"] for x in rows if x["clip"] != r["clip"]], 2)} for r in rows]
-    if a.voiced:
-        wavs = [load_audio(open(os.path.join(a.voiced, r["clip"] + ".wav"), "rb").read()) for r in rows]
-    else:
-        crema = crema_audio([r["tone"] for r in rows])
-        wavs = [crema[r["tone"]] for r in rows]
-    from rmr.audio_responder import family, voxtral_inputs
+    specs = [_audio_spec_for_row(r, a.voiced) for r in rows]
+    wav_map = resolve_audio_map(specs, a.voiced)
+    wavs = [wav_map[s] for s in specs]
 
-    proc = AutoProcessor.from_pretrained(a.model)
+    model_path = resolve(a.model) if ":" in a.model else a.model
+    proc = AutoProcessor.from_pretrained(model_path)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     dt = torch.bfloat16 if dev == "cuda" else torch.float32
-    fam = family(a.model)
+    fam = family(model_path)
     if fam == "voxtral":
         from transformers import VoxtralForConditionalGeneration as cls
     else:
         cls = Qwen2AudioForConditionalGeneration
-    model = cls.from_pretrained(a.model, dtype=dt).to(dev).eval()
+    model = cls.from_pretrained(model_path, dtype=dt).to(dev).eval()
     out, t0 = [], time.time()
     if fam == "voxtral":                 # one at a time (mistral-common builds one prompt per call)
         for r, w in zip(rows, wavs):
@@ -380,13 +575,18 @@ def text_baseline(a):
 
     rows = [json.loads(x) for x in open(a.heard)]
     lis, st = Listener(device="cuda"), Student(a.model)
-    crema = {} if a.voiced else crema_audio([r["tone"] for r in rows])
+    specs = [_audio_spec_for_row(r, a.voiced) for r in rows
+             if not a.voiced or os.path.exists(os.path.join(a.voiced, r["clip"] + ".wav")) or r.get("audio") or r.get("tone")]
+    wav_map = resolve_audio_map(specs, a.voiced)
     out = []
     for i, r in enumerate(rows):
-        path = os.path.join(a.voiced, r["clip"] + ".wav") if a.voiced else None
-        if path and not os.path.exists(path):
+        try:
+            sp = _audio_spec_for_row(r, a.voiced)
+        except KeyError:
             continue
-        h = lis.hear(path if path else (crema[r["tone"]], 16000))
+        if sp not in wav_map:
+            continue
+        h = lis.hear((wav_map[sp], 16000))
         h["context"] = r.get("context") or []
         try:
             d = st(h)
@@ -403,14 +603,11 @@ def text_baseline(a):
 def bench(a):
     """Latency and answers of an AudioStudent (in-process or a vLLM URL), one request at a time as when serving."""
     from rmr.audio_responder import AudioStudent
-    from rmr.voice import load_audio
 
     rows = [json.loads(x) for x in open(a.heard)][:a.limit or None]
-    if a.voiced:
-        wavs = [load_audio(open(os.path.join(a.voiced, r["clip"] + ".wav"), "rb").read()) for r in rows]
-    else:
-        crema = crema_audio([r["tone"] for r in rows])
-        wavs = [crema[r["tone"]] for r in rows]
+    specs = [_audio_spec_for_row(r, a.voiced) for r in rows]
+    wav_map = resolve_audio_map(specs, a.voiced)
+    wavs = [wav_map[s] for s in specs]
     st = AudioStudent(a.model)
     out, first, total = [], [], []
     for r, w in zip(rows, wavs):
@@ -442,19 +639,19 @@ def main():
     b.add_argument("--out", required=True)
     b.add_argument("--voiced", default="", help="score cloned voicings (<dir>/<clip>.wav) instead of CREMA-D clips")
     bu = sub.add_parser("build")
-    bu.add_argument("--sft", required=True, help="the text responder's SFT folder (train.jsonl, val.jsonl)")
-    bu.add_argument("--heard", required=True)
-    bu.add_argument("--voiced", required=True)
+    bu.add_argument("--sft", nargs="+", required=True, help="one or more SFT folders (train.jsonl, val.jsonl)")
+    bu.add_argument("--heard", nargs="+", required=True, help="one or more heard.jsonl files")
+    bu.add_argument("--voiced", default="", help="folder of cloned <clip>.wav voicings (for written lines)")
     bu.add_argument("--out", required=True)
     bu.add_argument("--max-wer", type=float, default=0.35)
-    bu.add_argument("--order", default="feeling,response,recipe,reading",
-                    help="answer field order; recipe before response starts the motion sooner (v2)")
+    bu.add_argument("--order", default="feeling,recipe,response,reading",
+                    help="answer field order; recipe right after feeling starts the motion sooner (v2 default)")
     bu.add_argument("--no-transcript", action="store_true", help="the model hears the words itself (v3)")
-    bu.add_argument("--distract", type=float, default=0.0,
-                    help="share of context-free training examples given unrelated earlier lines (same answer)")
+    bu.add_argument("--distract", type=float, default=0.2,
+                    help="share of context-free training examples given unrelated earlier lines (v2 default: 0.2)")
     t = sub.add_parser("train")
     t.add_argument("--data", required=True)
-    t.add_argument("--voiced", required=True)
+    t.add_argument("--voiced", default="")
     t.add_argument("--out", required=True)
     t.add_argument("--model", default="Qwen/Qwen2-Audio-7B-Instruct")
     t.add_argument("--epochs", type=float, default=2)
@@ -466,9 +663,29 @@ def main():
     t.add_argument("--grad-accum", type=int, default=8)
     t.add_argument("--eval-steps", type=int, default=25)
     t.add_argument("--encoder-lora", action="store_true", help="LoRA on the audio encoder too")
+    t.add_argument("--no-merge", action="store_true", help="save only adapter/ (~0.2 GB) instead of merged/ (~17 GB)")
+    dp = sub.add_parser("dpo_pairs")
+    dp.add_argument("--dpo", required=True, help="dpo.jsonl from scripts/dpo_from_ratings.py pairs")
+    dp.add_argument("--heard", nargs="+", required=True)
+    dp.add_argument("--voiced", default="")
+    dp.add_argument("--out", required=True)
+    dp.add_argument("--max-wer", type=float, default=0.35)
+    dp.add_argument("--order", default="feeling,recipe,response,reading")
+    dt = sub.add_parser("dpo")
+    dt.add_argument("--data", required=True, help="audio DPO pairs from dpo_pairs")
+    dt.add_argument("--voiced", default="")
+    dt.add_argument("--model", default="mszarski/reachy-voice:audio/student/v2")
+    dt.add_argument("--out", required=True)
+    dt.add_argument("--epochs", type=float, default=3)
+    dt.add_argument("--lr", type=float, default=1e-5)
+    dt.add_argument("--beta", type=float, default=0.1)
+    dt.add_argument("--r", type=int, default=16)
+    dt.add_argument("--bs", type=int, default=2)
+    dt.add_argument("--grad-accum", type=int, default=4)
+    dt.add_argument("--no-merge", action="store_true")
     an = sub.add_parser("answer")
     an.add_argument("--model", required=True)
-    an.add_argument("--heard", required=True, help="eval rows; audio from CREMA-D ('tone') unless --voiced")
+    an.add_argument("--heard", required=True, help="eval rows (crema:, dailytalk:, ami:, or --voiced)")
     an.add_argument("--voiced", default="", help="folder of <clip>.wav (cloned voicings of written lines)")
     an.add_argument("--out", required=True)
     an.add_argument("--batch", type=int, default=8)
@@ -486,8 +703,8 @@ def main():
     tb.add_argument("--voiced", default="")
     tb.add_argument("--out", required=True)
     a = ap.parse_args()
-    {"bakeoff": bakeoff, "build": build, "train": train, "answer": answer, "text_baseline": text_baseline,
-     "bench": bench}[a.cmd](a)
+    {"bakeoff": bakeoff, "build": build, "train": train, "dpo_pairs": dpo_pairs, "dpo": dpo,
+     "answer": answer, "text_baseline": text_baseline, "bench": bench}[a.cmd](a)
 
 
 if __name__ == "__main__":

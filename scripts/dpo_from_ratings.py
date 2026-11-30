@@ -71,6 +71,7 @@ def pairs(a):
 
 
 def train(a):
+    import torch
     from datasets import load_dataset
     from peft import LoraConfig
     from transformers import AutoTokenizer
@@ -78,19 +79,23 @@ def train(a):
 
     from rmr.planner.finetune import lm_class, resolve
 
+    gpu = torch.cuda.is_available()
     path = resolve(a.model)
     tok = AutoTokenizer.from_pretrained(path)
-    model = lm_class(path).from_pretrained(path, dtype="bfloat16")
+    model = lm_class(path).from_pretrained(path, dtype=torch.bfloat16 if gpu else torch.float32)
     ds = load_dataset("json", data_files=a.data, split="train").remove_columns(["clip", "votes"])
     cfg = DPOConfig(output_dir=a.out, num_train_epochs=a.epochs, per_device_train_batch_size=4,
                     gradient_accumulation_steps=4, learning_rate=a.lr, beta=a.beta, logging_steps=5,
-                    save_strategy="no", bf16=True, report_to=[])
+                    save_strategy="no", bf16=gpu, use_cpu=not gpu, report_to=[])
     tr = DPOTrainer(model=model, args=cfg, train_dataset=ds, processing_class=tok,
                     peft_config=LoraConfig(r=16, lora_alpha=32, target_modules="all-linear", task_type="CAUSAL_LM"))
     tr.train()
-    merged = tr.model.merge_and_unload()
-    merged.save_pretrained(f"{a.out}/merged")
-    tok.save_pretrained(f"{a.out}/merged")
+    tr.model.save_pretrained(f"{a.out}/adapter")
+    tok.save_pretrained(f"{a.out}/adapter")
+    if not a.no_merge:
+        merged = tr.model.merge_and_unload()
+        merged.save_pretrained(f"{a.out}/merged")
+        tok.save_pretrained(f"{a.out}/merged")
 
 
 def main():
@@ -103,11 +108,12 @@ def main():
     p.add_argument("--out", required=True)
     t = sub.add_parser("train")
     t.add_argument("--data", required=True)
-    t.add_argument("--model", required=True)
+    t.add_argument("--model", default="mszarski/reachy-voice:student/v8")
     t.add_argument("--out", required=True)
     t.add_argument("--epochs", type=float, default=2)
     t.add_argument("--lr", type=float, default=5e-6)
     t.add_argument("--beta", type=float, default=0.1)
+    t.add_argument("--no-merge", action="store_true")
     a = ap.parse_args()
     pairs(a) if a.cmd == "pairs" else train(a)
 
