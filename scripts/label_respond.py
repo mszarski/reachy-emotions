@@ -50,10 +50,14 @@ def main():
     done = {json.loads(l)["clip"] for l in open(lab_path)} if os.path.exists(lab_path) else set()
 
     def label(r):
+        want = label_of(r)
         try:
             t = respond(r, model=a.teacher, temperature=0.4)
-            got, _ = _batch([t["response"]], a.teacher)
-            t["recipe"] = got[t["response"]]["recipe"] if t["response"] in got else None
+            if want is None or t.get("feeling") == want:
+                got, _ = _batch([t["response"]], a.teacher)
+                t["recipe"] = got[t["response"]]["recipe"] if t["response"] in got else None
+            else:
+                t["recipe"] = None
             return {"clip": r["clip"], "ok": True, **t}
         except Exception as e:
             return {"clip": r["clip"], "ok": False, "error": f"{type(e).__name__}: {e}"}

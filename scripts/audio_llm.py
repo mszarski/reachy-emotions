@@ -447,6 +447,7 @@ def dpo(a):
     base = Qwen2AudioForConditionalGeneration.from_pretrained(path, dtype=dt).to(dev)
     base.config.use_cache = False
     base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    base.enable_input_require_grads()
     targets = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
     model = get_peft_model(base, LoraConfig(r=a.r, lora_alpha=2 * a.r, lora_dropout=0.0, target_modules=targets,
                                             task_type="CAUSAL_LM"))
