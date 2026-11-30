@@ -53,6 +53,7 @@ video { width: 100%; max-width: 100%; aspect-ratio: 6 / 5; background: var(--lin
 button { font: 600 15px var(--body); border-radius: 8px; padding: 12px 14px; cursor: pointer; border: 1px solid var(--line);
   background: var(--panel); color: var(--ink); }
 button.main { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button.small { font-size: 13px; padding: 6px 10px; }
 button:focus-visible { outline: 3px solid var(--pick); outline-offset: 2px; }
 button:disabled { opacity: 0.5; cursor: default; }
 .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; color: var(--muted); font-size: 13px; }
@@ -86,13 +87,14 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line
       <span class="progress" id="hint">Pick the best and the worst</span>
       <button class="main" id="submit" disabled>Next ▶</button>
     </div>
-    <div class="row"><span>Clips loop; tap one to replay it from the start.</span><button id="skip">Skip</button></div>
+    <div class="row"><span>Clips loop; tap one to replay it from the start.</span><span><button class="small" id="exportBtn" hidden>Download votes JSON</button> <button id="skip">Skip</button></span></div>
     <div class="status" id="status"></div>
   </section>
 
   <section class="card done" id="done" hidden>
     <p class="said" style="quotes:none">That's all of them. Thank you!</p>
     <p class="intro" style="margin:0 auto">Your choices are saved. You can close this page.</p>
+    <div style="justify-self:center"><button class="small" id="exportDone" hidden>Download votes JSON</button></div>
   </section>
 
   <details id="results" hidden>
@@ -107,17 +109,32 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line
 <script>
 const ITEMS = JSON.parse(document.getElementById('items').textContent);
 const $ = (id) => document.getElementById(id);
-let db = null, uid = null, mine = {}, order = [], idx = 0, writing = Promise.resolve(), readOnly = false, current = null;
+let db = null, uid = null, mine = {}, order = [], idx = 0, writing = Promise.resolve(), readOnly = false, current = null, localMode = false;
+const STORAGE_KEY = 'rmr_ratings_' + ITEMS.slice(0, 8).map((x) => x.id).join(',') + '_' + ITEMS.length;
 
 function status(msg, err = false) { $('status').textContent = msg; $('status').className = 'status' + (err ? ' err' : ''); }
 
-// a per-rater order, so different people see the comparisons in different orders
-function shuffled(seed) {
+// a per-rater order, so different people see the comparisons (and candidate positions) in different orders
+function shuffled(seed, n = ITEMS.length) {
   let h = 2166136261; for (const c of seed) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
   const rnd = () => ((h = Math.imul(h ^ (h >>> 15), 2246822507) ^ Math.imul(h ^ (h >>> 13), 3266489909)) >>> 0) / 4294967296;
-  const a = ITEMS.map((_, i) => i);
+  const a = Array.from({ length: n }, (_, i) => i);
   for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
   return a;
+}
+
+function getLocalUid() {
+  try {
+    let id = localStorage.getItem('rmr_rater_id');
+    if (!id) { id = 'r_' + Math.random().toString(36).slice(2, 10); localStorage.setItem('rmr_rater_id', id); }
+    return id;
+  } catch { return 'anon'; }
+}
+
+function downloadVotes() {
+  const blob = new Blob([JSON.stringify([{ collection: 'ratings', rater: uid || 'anon', updated: new Date().toISOString(), votes: mine }], null, 2)], { type: 'application/json' });
+  const u = URL.createObjectURL(blob), a = document.createElement('a');
+  a.href = u; a.download = 'response_ratings.json'; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000);
 }
 
 let pick = { best: null, worst: null };
@@ -125,12 +142,14 @@ let pick = { best: null, worst: null };
 function render() {
   const done = Object.keys(mine).length;
   $('progress').textContent = `${done} of ${ITEMS.length} rated`;
+  $('exportBtn').hidden = !localMode || !done;
+  $('exportDone').hidden = !localMode || !done;
   while (idx < order.length && mine[ITEMS[order[idx]].id]) idx++;
   if (idx >= order.length) { $('item').hidden = true; $('done').hidden = false; return; }
   const it = ITEMS[order[idx]], k = it.answers.length;
   // display order: shuffled per rater and item, so position says nothing about the model
-  const disp = shuffled((uid || 'anon') + it.id).slice(0, ITEMS.length).filter((x) => x < k);
-  current = { it, disp: disp.length === k ? disp : it.answers.map((_, j) => j) };
+  const disp = shuffled((uid || 'anon') + ':' + it.id, k);
+  current = { it, disp };
   pick = { best: null, worst: null };
   $('context').replaceChildren(...(it.context || []).slice(-2).map((t) => { const li = document.createElement('li'); li.textContent = t; return li; }));
   $('said').textContent = it.text;
@@ -171,6 +190,33 @@ function mark(kind, j) {
   $('submit').disabled = !(pick.best !== null && pick.worst !== null);
 }
 
+function renderResultsFromDocs(docs) {
+  const score = {}, train = { items: 0, pairs: 0 }; let raters = 0;
+  const byId = Object.fromEntries(ITEMS.map((it) => [it.id, it]));
+  for (const d of docs) {
+    const votes = (d.data ? d.data() || {} : d).votes || {}; if (Object.keys(votes).length) raters++;
+    for (const [id, v] of Object.entries(votes)) {
+      const it = byId[id]; if (!it) continue;
+      const k = it.answers.length;
+      if (it.pool === 'train') { if (!v.same) { train.items++; train.pairs += k > 2 ? 2 * k - 3 : 1; } continue; }
+      for (const [j, a] of it.answers.entries()) {
+        const s = score[a.model] || (score[a.model] = { best: 0, worst: 0, shown: 0 });
+        s.shown++; if (!v.same && v.best === j) s.best++; if (!v.same && v.worst === j) s.worst++;
+      }
+    }
+  }
+  if (!raters) return;
+  const rows = Object.entries(score).sort((a, b) => (b[1].best - b[1].worst) / b[1].shown - (a[1].best - a[1].worst) / a[1].shown);
+  $('resultsTable').innerHTML = '<tr><th>Test clips: model</th><th>Best</th><th>Worst</th><th>Shown</th><th>Score</th></tr>';
+  for (const [m, s] of rows) {
+    const tr = document.createElement('tr');
+    for (const t of [m, s.best, s.worst, s.shown, ((s.best - s.worst) / s.shown).toFixed(2)]) { const td = document.createElement('td'); td.textContent = String(t); tr.appendChild(td); }
+    $('resultsTable').appendChild(tr);
+  }
+  $('resultsNote').textContent = `${raters} rater${raters === 1 ? '' : 's'} so far. Score = (times best - times worst) / times shown, from -1 to 1. Training clips: ${train.items} rated, ${train.pairs} preference pairs for tuning.`;
+  $('results').hidden = false;
+}
+
 async function save(same = false) {
   if (!current || readOnly) return;
   const { it, disp } = current;
@@ -179,6 +225,20 @@ async function save(same = false) {
   mine = { ...mine, [it.id]: vote };
   idx++;
   setTimeout(render, 250);
+  if (localMode) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(mine)); } catch { /* private mode */ }
+    renderResultsFromDocs([{ votes: mine }]);
+    if (location.protocol.startsWith('http')) {
+      writing = writing.then(async () => {
+        try {
+          const res = await fetch('/api/ratings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ collection: 'ratings', rater: uid, votes: mine }) });
+          status(res.ok ? 'Saved.' : 'Saved in this browser (use Download votes JSON to export).');
+        } catch { status('Saved in this browser (use Download votes JSON to export).'); }
+      });
+    } else status('Saved in this browser (use Download votes JSON to export).');
+    return;
+  }
   if (!db || !uid) { status('Not saved: sign in to claude.ai so your choices count.', true); return; }
   writing = writing.then(async () => {
     try { await db.doc('ratings/' + uid).set({ votes: mine, updated: vote.at }); status(''); }
@@ -190,41 +250,25 @@ async function save(same = false) {
 }
 
 async function showResults() {
-  try {
-    const snap = await db.collection('ratings').get();
-    const score = {}, train = { items: 0, pairs: 0 }; let raters = 0;
-    const byId = Object.fromEntries(ITEMS.map((it) => [it.id, it]));
-    for (const d of snap.docs) {
-      const votes = (d.data() || {}).votes || {}; if (Object.keys(votes).length) raters++;
-      for (const [id, v] of Object.entries(votes)) {
-        const it = byId[id]; if (!it) continue;
-        const k = it.answers.length;
-        if (it.pool === 'train') { if (!v.same) { train.items++; train.pairs += k > 2 ? 2 * k - 3 : 1; } continue; }
-        for (const [j, a] of it.answers.entries()) {
-          const s = score[a.model] || (score[a.model] = { best: 0, worst: 0, shown: 0 });
-          s.shown++; if (!v.same && v.best === j) s.best++; if (!v.same && v.worst === j) s.worst++;
-        }
-      }
-    }
-    const rows = Object.entries(score).sort((a, b) => (b[1].best - b[1].worst) / b[1].shown - (a[1].best - a[1].worst) / a[1].shown);
-    $('resultsTable').innerHTML = '<tr><th>Test clips: model</th><th>Best</th><th>Worst</th><th>Shown</th><th>Score</th></tr>';
-    for (const [m, s] of rows) {
-      const tr = document.createElement('tr');
-      for (const t of [m, s.best, s.worst, s.shown, ((s.best - s.worst) / s.shown).toFixed(2)]) { const td = document.createElement('td'); td.textContent = String(t); tr.appendChild(td); }
-      $('resultsTable').appendChild(tr);
-    }
-    $('resultsNote').textContent = `${raters} rater${raters === 1 ? '' : 's'} so far. Score = (times best - times worst) / times shown, from -1 to 1. Training clips: ${train.items} rated, ${train.pairs} preference pairs for tuning.`;
-    $('results').hidden = false;
-  } catch { /* results are optional */ }
+  try { const snap = await db.collection('ratings').get(); renderResultsFromDocs(snap.docs); } catch { /* results are optional */ }
 }
 
 $('submit').addEventListener('click', () => save());
 $('same').addEventListener('click', () => save(true));
 $('skip').addEventListener('click', () => { idx++; if (idx >= order.length) idx = 0; render(); });
+$('exportBtn').addEventListener('click', downloadVotes);
+$('exportDone').addEventListener('click', downloadVotes);
 order = shuffled('anon'); render();
 (async () => {
   const claude = window.claude;
-  if (!claude) { status('Open this page on claude.ai to save your choices.', true); return; }
+  if (!claude) {
+    localMode = true; uid = getLocalUid();
+    order = shuffled(uid); idx = 0;
+    try { const raw = localStorage.getItem(STORAGE_KEY); if (raw) mine = JSON.parse(raw) || {}; } catch { /* start fresh */ }
+    render();
+    if (Object.keys(mine).length) renderResultsFromDocs([{ votes: mine }]);
+    return;
+  }
   const [user, store] = await Promise.all([claude.use('user'), claude.use('db')]);
   db = store; uid = user ? await user.id() : null;
   if (!db || !uid) { status('Sign in to claude.ai to save your choices.', true); return; }

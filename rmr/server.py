@@ -445,6 +445,22 @@ def create_app(engine):
             raise HTTPException(422, "a move of 1 to 16 s at 25 Hz is expected")
         return {"ok": True, "id": engine.feedback.add_clip(c.label, c.description, c.move, c.mirror)}
 
+    class PageRatings(BaseModel):
+        collection: str = Field(min_length=1, max_length=40, pattern=r"^[a-z0-9_-]+$")
+        rater: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")
+        votes: dict | list
+
+    @app.post("/api/ratings")
+    def page_ratings(r: PageRatings):
+        """Votes from deploy/*_page.html when hosted outside claude.ai, saved to page_ratings.jsonl."""
+        import json
+        if engine.feedback is None:
+            raise HTTPException(503, "saving is off on this server (--feedback-dir)")
+        if len(r.votes) > 2000 or len(json.dumps(r.votes)) > 500_000:
+            raise HTTPException(413, "too many votes in one payload")
+        engine.feedback.add_page_ratings(r.collection, r.rater, r.votes)
+        return {"ok": True}
+
     @app.get("/api/mood")
     def mood(session: str = ""):
         """Reachy's current mood in this conversation (rmr.mood), decayed to now."""

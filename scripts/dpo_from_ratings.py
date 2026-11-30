@@ -31,6 +31,13 @@ def pairs(a):
     if os.path.isdir(a.ratings):            # the ArtifactData export: one JSON file per rater
         docs = [json.load(open(os.path.join(dp, f))) for dp, _, fs in os.walk(a.ratings) for f in fs
                 if f.endswith(".json")]
+    elif a.ratings.endswith(".jsonl"):      # server page_ratings.jsonl: keep latest snapshot per rater
+        by_rater = {}
+        for line in open(a.ratings):
+            rec = json.loads(line)
+            if rec.get("collection", "ratings") == "ratings":
+                by_rater[rec.get("rater", "")] = rec
+        docs = list(by_rater.values())
     else:
         raw = json.load(open(a.ratings))
         docs = raw if isinstance(raw, list) else raw.get("documents", raw.get("docs", []))

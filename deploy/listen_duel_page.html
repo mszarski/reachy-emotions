@@ -16,6 +16,7 @@
 :root[data-theme="dark"] {
   --bg: #0f1719; --panel: #172226; --ink: #e3ecee; --muted: #93a6ab; --line: #2a3a3f;
   --accent: #4fb5ba; --accent-ink: #062022; --pick: #f08a45; color-scheme: dark }
+[hidden] { display: none !important; }
 body { background: var(--bg); color: var(--ink); font: 16px/1.5 var(--body); }
 .wrap { max-width: 980px; margin: 0 auto; padding-inline: 16px; padding-block: 20px 40px; display: grid; gap: 18px; }
 header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
@@ -33,11 +34,13 @@ video { width: 100%; max-width: 100%; aspect-ratio: 32 / 28; background: var(--l
 button { font: 600 15px var(--body); border-radius: 8px; padding: 12px 14px; cursor: pointer; border: 1px solid var(--line);
   background: var(--panel); color: var(--ink); }
 button.main { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button.small { font-size: 13px; padding: 6px 10px; }
 button:focus-visible { outline: 3px solid var(--pick); outline-offset: 2px; }
 button:disabled { opacity: 0.5; cursor: default; }
 .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; color: var(--muted); font-size: 13px; }
 .status { min-height: 1.5em; color: var(--muted); font-size: 14px; }
 .status.err { color: var(--pick); }
+.done { text-align: center; padding: 30px 18px; }
 details { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
 summary { cursor: pointer; font: 600 15px var(--display); }
 table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
@@ -52,21 +55,27 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line
     <h1>Which one is the better listener?</h1>
     <span class="progress" id="progress">0 votes</span>
   </header>
-  <p class="intro">Two Reachy Minis listen to the same person talking. Press play with the sound on, then pick the one that seems more attentive and natural, the one you would rather talk to. The page learns from your votes and keeps showing you the closest contenders, so every vote counts. Rate as many as you like; 40 is plenty. Keys: ← left, ↓ about the same, → right, space to replay.</p>
+  <p class="intro">Two Reachy Minis listen to the same person talking. Press play with the sound on, then pick the one that seems more attentive and natural, the one you would rather talk to. The page learns from your votes and keeps showing you the closest contenders without repeating clips. Keys: ← left, ↓ about the same, → right, space to replay.</p>
 
-  <section class="card" aria-live="polite">
+  <section class="card" id="item" aria-live="polite">
     <div class="pair">
       <div class="side" id="sideL"><span class="tag">Left</span><video id="vidL" playsinline preload="auto"></video></div>
       <div class="side" id="sideR"><span class="tag">Right</span><video id="vidR" playsinline muted preload="auto"></video></div>
     </div>
     <p class="said" id="said">Loading…</p>
-    <div class="row"><button id="play">▶ Play both</button><span id="kind"></span></div>
+    <div class="row"><button id="play">▶ Play both</button><button class="small" id="exportBtn" hidden>Download votes JSON</button></div>
     <div class="choices">
       <button class="main" id="pickL">◀ Left is better</button>
       <button class="same" id="pickS">About the same</button>
       <button class="main" id="pickR">Right is better ▶</button>
     </div>
     <div class="status" id="status"></div>
+  </section>
+
+  <section class="card done" id="done" hidden>
+    <p class="said" id="doneMsg" style="font-size:18px;color:var(--ink)">That's all of the speech clips. Thank you!</p>
+    <p class="intro" style="margin:0 auto">Your votes are saved without repeating any clip.</p>
+    <div style="justify-self:center"><button class="small" id="exportDone" hidden>Download votes JSON</button></div>
   </section>
 
   <details id="results" hidden>
@@ -81,7 +90,8 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line
 <script>
 const DATA = JSON.parse(document.getElementById('data').textContent);   // {styles, clips: [{clip, text}], urls}
 const S = DATA.styles, CLIPS = DATA.clips.map((x) => x.clip), $ = (id) => document.getElementById(id);
-let db = null, uid = null, votes = [], current = null, readOnly = false, writing = Promise.resolve();
+let db = null, uid = null, votes = [], current = null, readOnly = false, writing = Promise.resolve(), localMode = false;
+const STORAGE_KEY = 'rmr_listen_duels_' + CLIPS.join(',');
 
 function status(m, err = false) { $('status').textContent = m; $('status').className = 'status' + (err ? ' err' : ''); }
 // <duel> pure functions, also run by tests/test_listen_rating.py in node
@@ -105,43 +115,88 @@ function fitBT(S, vs) {
 }
 
 function shown(S, vs) { const c = Object.fromEntries(S.map((s) => [s, 0])); for (const v of vs) { c[v.l]++; c[v.r]++; } return c; }
+function pairKey(a, b) { return a < b ? a + '\0' + b : b + '\0' + a; }
 
-/** The next duel {l, r, clip, repeat?} given the votes so far. */
-function nextDuel(S, votes, clips, rnd, warmup = 6, repeatEvery = 20) {
+/** The next duel {l, r, clip} given the votes so far, never repeating clips (while unseen remain) or pairs. */
+function nextDuel(S, votes, clips, rnd, warmup = 6) {
   const n = votes.length;
-  const decided = votes.filter((v) => v.choice !== 'same' && !v.repeat);
-  if (n >= repeatEvery && n % repeatEvery === repeatEvery - 1 && decided.length) {
-    const v = decided[Math.floor(rnd() * decided.length)];       // an earlier decided duel, sides swapped
-    return { l: v.r, r: v.l, clip: v.clip, repeat: true };
-  }
   const c = shown(S, votes);
+  const seenPairs = new Set(votes.map((v) => pairKey(v.l, v.r)));
   let a, b;
   if (n < warmup) {                                             // warm-up: every style at least once
     const fresh = S.filter((s) => c[s] === 0);
     a = fresh.length ? fresh[Math.floor(rnd() * fresh.length)] : S[Math.floor(rnd() * S.length)];
-    const rest = (fresh.length > 1 ? fresh : S).filter((s) => s !== a);
+    const cand = (fresh.length > 1 ? fresh : S).filter((s) => s !== a);
+    const unseen = cand.filter((s) => !seenPairs.has(pairKey(a, s)));
+    const rest = unseen.length ? unseen : cand;
     b = rest[Math.floor(rnd() * rest.length)];
-  } else {                                                      // double Thompson sampling
-    const { th, v } = fitBT(S, votes.filter((x) => !x.repeat));
+  } else {                                                      // double Thompson sampling without pair repeats
+    const { th, v } = fitBT(S, votes);
     const draw = () => Object.fromEntries(S.map((s) => [s, th[s] + Math.sqrt(v[s]) * gauss(rnd)]));
     const d1 = draw(); a = S.reduce((x, y) => d1[y] > d1[x] ? y : x);
-    const d2 = draw(); b = S.filter((s) => s !== a).reduce((x, y) => d2[y] > d2[x] ? y : x);
-    if (rnd() < 0.15) b = S.filter((s) => s !== a).sort((x, y) => c[x] - c[y])[0];   // keep exploring a little
+    const others = S.filter((s) => s !== a);
+    const unseen = others.filter((s) => !seenPairs.has(pairKey(a, s)));
+    const pool = unseen.length ? unseen : others;
+    const d2 = draw(); b = pool.reduce((x, y) => d2[y] > d2[x] ? y : x);
+    if (rnd() < 0.15) b = [...pool].sort((x, y) => c[x] - c[y])[0];   // keep exploring a little
   }
-  let clip = clips[n % clips.length];
-  const last = votes[n - 1];
-  if (last && last.clip === clip) clip = clips[(n + 1) % clips.length];
+  const cc = Object.fromEntries(clips.map((x) => [x, 0]));
+  for (const v of votes) if (v.clip in cc) cc[v.clip]++;
+  const minC = Math.min(...clips.map((x) => cc[x]));
+  let poolC = clips.filter((x) => cc[x] === minC);
+  const lastClip = n ? votes[n - 1].clip : null;
+  if (poolC.length > 1 && lastClip) poolC = poolC.filter((x) => x !== lastClip);
+  else if (poolC.length === 1 && poolC[0] === lastClip && clips.length > 1) poolC = clips.filter((x) => x !== lastClip);
+  const clip = poolC[Math.floor(rnd() * poolC.length)];
   return rnd() < 0.5 ? { l: a, r: b, clip } : { l: b, r: a, clip };
 }
 // </duel>
 
+function getLocalUid() {
+  try {
+    let id = localStorage.getItem('rmr_rater_id');
+    if (!id) { id = 'r_' + Math.random().toString(36).slice(2, 10); localStorage.setItem('rmr_rater_id', id); }
+    return id;
+  } catch { return 'anon'; }
+}
+
+function downloadVotes() {
+  const blob = new Blob([JSON.stringify([{ collection: 'listen_duels', rater: uid || 'anon', updated: new Date().toISOString(), votes }], null, 2)], { type: 'application/json' });
+  const u = URL.createObjectURL(blob), a = document.createElement('a');
+  a.href = u; a.download = 'listen_duel_votes.json'; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000);
+}
+
+function renderResultsFromAll(all, raters) {
+  if (!all.length) return;
+  const { th, v } = fitBT(S, all), c = shown(S, all);
+  const rows = [...S].sort((a, b) => th[b] - th[a]);
+  $('resultsTable').innerHTML = '<tr><th>Style</th><th>Strength</th><th>± (1 sd)</th><th>Shown</th></tr>';
+  for (const s of rows) {
+    const tr = document.createElement('tr');
+    for (const t of [s, Math.exp(th[s]).toFixed(2), `×${Math.exp(Math.sqrt(v[s])).toFixed(2)}`, String(c[s])]) { const td = document.createElement('td'); td.textContent = t; tr.appendChild(td); }
+    $('resultsTable').appendChild(tr);
+  }
+  $('resultsNote').textContent = `${all.length} votes from ${raters} rater${raters === 1 ? '' : 's'}. scripts/listen_rating.py fit gives intervals and a suggested next style.`;
+  $('results').hidden = false;
+}
+
 function render() {
-  $('progress').textContent = `${votes.length} vote${votes.length === 1 ? '' : 's'}`;
+  $('progress').textContent = `${votes.length} of ${CLIPS.length} clips rated`;
+  $('exportBtn').hidden = !localMode || !votes.length;
+  $('exportDone').hidden = !localMode || !votes.length;
+  const seenClips = new Set(votes.map((v) => v.clip));
+  if (CLIPS.length && CLIPS.every((c) => seenClips.has(c))) {
+    current = null;
+    $('item').hidden = true; $('done').hidden = false;
+    $('doneMsg').textContent = `That's all ${CLIPS.length} clips. Thank you!`;
+    if (localMode) renderResultsFromAll(votes, 1);
+    return;
+  }
+  $('item').hidden = false; $('done').hidden = true;
   current = nextDuel(S, votes, CLIPS, Math.random);
   const url = (s) => DATA.urls[`${current.clip}__${s}`];
   $('vidL').src = url(current.l); $('vidR').src = url(current.r);
   $('said').textContent = '“' + (DATA.clips.find((x) => x.clip === current.clip) || {}).text + '”';
-  $('kind').textContent = current.repeat ? 'a repeat, to check consistency' : '';
   for (const s of ['L', 'R']) $('side' + s).classList.remove('picked');
   for (const b of ['pickL', 'pickS', 'pickR']) $(b).disabled = readOnly;
 }
@@ -164,6 +219,20 @@ async function choose(which) {
   if (which !== 'S') $('side' + which).classList.add('picked');
   votes = [...votes, { ...current, choice, at: new Date().toISOString() }];
   setTimeout(render, 250);
+  if (localMode) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(votes)); } catch { /* private mode */ }
+    renderResultsFromAll(votes, 1);
+    if (location.protocol.startsWith('http')) {
+      writing = writing.then(async () => {
+        try {
+          const res = await fetch('/api/ratings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ collection: 'listen_duels', rater: uid, votes }) });
+          status(res.ok ? 'Saved.' : 'Saved in this browser (use Download votes JSON to export).');
+        } catch { status('Saved in this browser (use Download votes JSON to export).'); }
+      });
+    } else status('Saved in this browser (use Download votes JSON to export).');
+    return;
+  }
   if (!db || !uid) { status('Not saved: sign in to claude.ai so your votes count.', true); return; }
   const body = { votes, updated: new Date().toISOString() };
   writing = writing.then(async () => {
@@ -180,21 +249,14 @@ async function showResults() {
     const snap = await db.collection('listen_duels').get();
     const all = []; let raters = 0;
     for (const d of snap.docs) { const vs = (d.data() || {}).votes || []; if (vs.length) raters++; all.push(...vs.filter((v) => !v.repeat)); }
-    const { th, v } = fitBT(S, all), c = shown(S, all);
-    const rows = [...S].sort((a, b) => th[b] - th[a]);
-    $('resultsTable').innerHTML = '<tr><th>Style</th><th>Strength</th><th>± (1 sd)</th><th>Shown</th></tr>';
-    for (const s of rows) {
-      const tr = document.createElement('tr');
-      for (const t of [s, Math.exp(th[s]).toFixed(2), `×${Math.exp(Math.sqrt(v[s])).toFixed(2)}`, String(c[s])]) { const td = document.createElement('td'); td.textContent = t; tr.appendChild(td); }
-      $('resultsTable').appendChild(tr);
-    }
-    $('resultsNote').textContent = `${all.length} votes from ${raters} rater${raters === 1 ? '' : 's'}. scripts/listen_rating.py fit gives intervals and a suggested next style.`;
-    $('results').hidden = false;
+    renderResultsFromAll(all, raters);
   } catch { /* optional */ }
 }
 
 for (const [b, w] of [['pickL', 'L'], ['pickS', 'S'], ['pickR', 'R']]) $(b).addEventListener('click', () => choose(w));
 $('play').addEventListener('click', playBoth);
+$('exportBtn').addEventListener('click', downloadVotes);
+$('exportDone').addEventListener('click', downloadVotes);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowLeft') choose('L'); else if (e.key === 'ArrowRight') choose('R');
   else if (e.key === 'ArrowDown') { e.preventDefault(); choose('S'); } else if (e.key === ' ') { e.preventDefault(); playBoth(); }
@@ -203,7 +265,13 @@ document.addEventListener('keydown', (e) => {
 render();
 (async () => {
   const claude = window.claude;
-  if (!claude) { status('Open this page on claude.ai to save your votes.', true); return; }
+  if (!claude) {
+    localMode = true; uid = getLocalUid();
+    try { const raw = localStorage.getItem(STORAGE_KEY); if (raw) votes = JSON.parse(raw) || []; } catch { /* fresh */ }
+    render();
+    if (votes.length) renderResultsFromAll(votes, 1);
+    return;
+  }
   const [user, store] = await Promise.all([claude.use('user'), claude.use('db')]);
   db = store; uid = user ? await user.id() : null;
   if (!db || !uid) { status('Sign in to claude.ai to save your votes.', true); return; }

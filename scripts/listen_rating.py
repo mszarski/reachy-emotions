@@ -148,11 +148,18 @@ def bradley_terry(names, games, iters=500):
 
 
 def load_votes(path):
-    """The exported votes: a folder of JSON files (ArtifactData export, one per rater) or one JSON list."""
+    """The exported votes: a folder of JSON files, one JSON list/doc, or server ``page_ratings.jsonl``."""
     if os.path.isdir(path):
         return [json.load(open(os.path.join(dp, f))) for dp, _, fs in os.walk(path) for f in fs if f.endswith(".json")]
+    if path.endswith(".jsonl"):
+        by_rater = {}
+        for line in open(path):
+            rec = json.loads(line)
+            if rec.get("collection") in (None, "listen_duels", "listen_votes"):
+                by_rater[(rec.get("collection"), rec.get("rater", ""))] = rec
+        return list(by_rater.values())
     raw = json.load(open(path))
-    return raw if isinstance(raw, list) else raw.get("documents", [])
+    return raw if isinstance(raw, list) else raw.get("documents", [raw])
 
 
 def games_from(docs, items=None):

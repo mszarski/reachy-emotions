@@ -324,3 +324,27 @@ def test_feedback_rejects_zero_rating_and_caps_buffered_audio(client, tmp_path):
     ids = [turns.new("s", b"x" * 2000) for _ in range(5)]
     assert turns.audio_bytes <= 5000
     assert turns.get(ids[0]).get("_audio") is None and turns.get(ids[-1])["_audio"] == b"x" * 2000
+
+
+def test_page_ratings_endpoint_and_jsonl_loader(client, tmp_path):
+    import sys
+    from pathlib import Path
+
+    from rmr.feedback import FeedbackLog
+
+    eng = client.app.state.engine
+    eng.feedback = None
+    assert client.post("/api/ratings", json={"collection": "listen_duels", "rater": "r_1", "votes": []}).status_code == 503
+    eng.feedback = FeedbackLog(str(tmp_path))
+    v1 = [{"l": "x06", "r": "still", "clip": "c0", "choice": "left"}]
+    v2 = [*v1, {"l": "x06", "r": "lively", "clip": "c1", "choice": "right"}]
+    assert client.post("/api/ratings", json={"collection": "listen_duels", "rater": "r_1", "votes": v1}).json()["ok"]
+    assert client.post("/api/ratings", json={"collection": "listen_duels", "rater": "r_1", "votes": v2}).json()["ok"]
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from listen_rating import games_from, load_votes
+
+    docs = load_votes(str(tmp_path / "page_ratings.jsonl"))
+    assert len(docs) == 1 and len(docs[0]["votes"]) == 2
+    games, _ = games_from(docs)
+    assert games == [("x06", "still", 1.0), ("lively", "x06", 1.0)]
+

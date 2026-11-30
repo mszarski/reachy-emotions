@@ -27,7 +27,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=16.5)
     ap.add_argument("--floor", type=float, default=0.6)
     ap.add_argument("--others", type=float, default=0.1)
-    ap.add_argument("--shards", default="test-00001,test-00002,test-00003,validation-00000")
+    ap.add_argument("--shards", default="test-00000,test-00001,test-00002,test-00003,test-00004,test-00005")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     import pyarrow.parquet as pq

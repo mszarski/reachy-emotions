@@ -103,3 +103,11 @@ class FeedbackLog:
             with open(os.path.join(self.folder, "clips", cid + ".json"), "w") as f:
                 json.dump(rec, f)
         return cid
+
+    def add_page_ratings(self, collection, rater, votes):
+        rec = {"collection": collection, "rater": rater, "updated": time.time(), "votes": votes}
+        lock = self.scheduler.lock if self.scheduler else self.lock
+        with lock:
+            with open(os.path.join(self.folder, "page_ratings.jsonl"), "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        return rec
