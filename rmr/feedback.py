@@ -20,26 +20,43 @@ import uuid
 from collections import OrderedDict
 
 MAX_TURNS = 500
+MAX_AUDIO_BYTES = 64_000_000
 
 
 class Turns:
-    """The last ``MAX_TURNS`` voice turns, by id."""
+    """The last ``MAX_TURNS`` voice turns, by id, with raw audio capped at ``MAX_AUDIO_BYTES``."""
 
-    def __init__(self, max_turns=MAX_TURNS):
-        self.max_turns, self.turns, self.lock = max_turns, OrderedDict(), threading.Lock()
+    def __init__(self, max_turns=MAX_TURNS, max_audio_bytes=MAX_AUDIO_BYTES):
+        self.max_turns, self.max_audio_bytes = max_turns, max_audio_bytes
+        self.turns, self.audio_bytes, self.lock = OrderedDict(), 0, threading.Lock()
 
     def new(self, session, audio):
         tid = uuid.uuid4().hex[:12]
+        n = len(audio) if audio else 0
         with self.lock:
             self.turns[tid] = {"turn": tid, "session": session or "", "time": time.time(), "_audio": audio}
+            self.audio_bytes += n
             while len(self.turns) > self.max_turns:
-                self.turns.popitem(last=False)
+                _, old = self.turns.popitem(last=False)
+                self.audio_bytes -= len(old.get("_audio") or b"")
+            if self.audio_bytes > self.max_audio_bytes:
+                for k, old in self.turns.items():
+                    if k == tid or not old.get("_audio"):
+                        continue
+                    self.audio_bytes -= len(old.pop("_audio"))
+                    if self.audio_bytes <= self.max_audio_bytes:
+                        break
         return tid
 
     def update(self, tid, **kw):
         with self.lock:
             if tid in self.turns:
                 self.turns[tid].update(kw)
+
+    def drop_audio(self, tid):
+        with self.lock:
+            if tid in self.turns and self.turns[tid].get("_audio"):
+                self.audio_bytes -= len(self.turns[tid].pop("_audio"))
 
     def get(self, tid):
         with self.lock:
@@ -58,15 +75,21 @@ class FeedbackLog:
             self.scheduler = CommitScheduler(repo_id=repo, repo_type="dataset", folder_path=folder, every=every,
                                              private=True, path_in_repo="live")
 
-    def add(self, turn, rating, save_audio=False, note=""):
+    def add(self, turn, rating, save_audio=False, note="", turns=None):
         audio = turn.pop("_audio", None)
         rec = {**turn, "rating": int(rating), "note": note[:500], "rated_at": time.time(), "audio": None}
         lock = self.scheduler.lock if self.scheduler else self.lock
         with lock:
-            if save_audio and audio:
-                rec["audio"] = f"audio/{turn['turn']}.wav"
-                with open(os.path.join(self.folder, rec["audio"]), "wb") as f:
-                    f.write(audio)
+            if save_audio:
+                rel = f"audio/{turn['turn']}.wav"
+                dst = os.path.join(self.folder, rel)
+                if audio:
+                    with open(dst, "wb") as f:
+                        f.write(audio)
+                    if turns is not None:
+                        turns.drop_audio(turn["turn"])
+                if audio or os.path.exists(dst):
+                    rec["audio"] = rel
             with open(os.path.join(self.folder, "ratings.jsonl"), "a") as f:
                 f.write(json.dumps(rec) + "\n")
         return rec

@@ -45,15 +45,16 @@ def _post_local(payload):
     return {"choices": [{"message": {"content": tok.decode(g[0, enc["input_ids"].shape[1]:], skip_special_tokens=True)}}]}
 
 
-def _key():
+def _key(base=None):
     key = os.environ.get("PLANNER_API_KEY") or os.environ.get("HF_TOKEN")
-    if not key:
-        raise SystemExit("Set HF_TOKEN (or PLANNER_API_KEY for another OpenAI-compatible endpoint).")
+    if not key and "huggingface.co" in (base or BASE_URL):
+        raise RuntimeError("Set HF_TOKEN (or PLANNER_API_KEY for another OpenAI-compatible endpoint).")
     return key
 
 
 def _post(payload, timeout=180):
-    if os.environ.get("PLANNER_BASE_URL") == "local":
+    base = os.environ.get("PLANNER_BASE_URL", BASE_URL)
+    if base == "local":
         payload = dict(payload)
         rf = payload.pop("response_format", None)
         if rf:      # transformers cannot enforce the schema: state it in the prompt instead
@@ -62,8 +63,12 @@ def _post(payload, timeout=180):
             msgs[-1]["content"] += f"\n\nAnswer with one JSON object that matches this JSON schema exactly:\n{schema}"
             payload["messages"] = msgs
         return _post_local(payload)
-    req = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(),
-                                 headers={"Authorization": f"Bearer {_key()}", "Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    key = _key(base)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(),
+                                 headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 

@@ -19,12 +19,16 @@ fine-tuned planners on a GPU.
 """
 import argparse
 import os
+import threading
 import time
+from collections import OrderedDict
+from typing import Literal
 
 from .motion import traj_to_move
 from .planner.write import _batch
 from .reach import Reach
 from .recipe import variants
+
 
 def voice_device():
     """Whisper and the speech-emotion models run on the GPU when there is one."""
@@ -33,8 +37,14 @@ def voice_device():
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def _env_bool(name, default=False):
+    v = os.environ.get(name)
+    return default if v is None else v.strip().lower() not in ("0", "false", "no", "off", "")
+
+
 VIEWER = os.path.join(os.path.dirname(__file__), "..", "visualizer")
 MAX_PROMPT = 300
+MAX_AUDIO_UPLOAD = 8_000_000
 
 
 class Engine:
@@ -56,14 +66,41 @@ class Engine:
         self.listener_weights = None        # path of the learned listener's JSON weights, served to the viewer
         self.history = {}                   # session -> [(time, what they said)], the conversation so far
         self.calibrate = calibrate          # per-session level correction of the voice attributes (rmr.voice)
-        self.calibrations = {}              # session -> rmr.voice.Calibration
+        self.calibrations = OrderedDict()   # session -> rmr.voice.Calibration (LRU-bounded)
         from .feedback import Turns
         self.turns = Turns()                # recent voice turns by id, for ratings (rmr.feedback)
         self.feedback = None                # rmr.feedback.FeedbackLog, set by main()
-        self.moods = {}                     # session -> rmr.mood.Mood
+        self.moods = OrderedDict()          # session -> rmr.mood.Mood (LRU-bounded)
+        self._load_lock = threading.Lock()
+        self._gen_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         if planner:
             from .planner.finetune import Planner
             self.finetuned = Planner(planner)
+
+    def _ensure_listener(self):
+        if self.listener is None:
+            with self._load_lock:
+                if self.listener is None:
+                    from .voice import Listener
+                    self.listener = Listener(device=voice_device())
+        return self.listener
+
+    def _ensure_student(self):
+        if self.student is None:
+            with self._load_lock:
+                if self.student is None:
+                    from .respond import Student
+                    self.student = Student(self.voice_model)
+        return self.student
+
+    def _ensure_audio_student(self):
+        if self.audio_student is None:
+            with self._load_lock:
+                if self.audio_student is None:
+                    from .audio_responder import AudioStudent
+                    self.audio_student = AudioStudent(self.audio_model)
+        return self.audio_student
 
     def plan(self, prompt):
         if self.finetuned is not None:
@@ -78,7 +115,8 @@ class Engine:
     def context(self, session):
         """The person's last few lines in this session (oldest first), within ``HISTORY_S``."""
         now = time.time()
-        return [x for t, x in self.history.get(session or "", []) if now - t < self.HISTORY_S][-self.HISTORY_TURNS:]
+        with self._state_lock:
+            return [x for t, x in self.history.get(session or "", []) if now - t < self.HISTORY_S][-self.HISTORY_TURNS:]
 
     def remember(self, session, heard):
         """Give ``heard`` the person's last few lines in this session as context (the student was trained with the
@@ -86,16 +124,33 @@ class Engine:
         if not session:
             return
         now = time.time()
-        past = [(t, x) for t, x in self.history.get(session, []) if now - t < self.HISTORY_S]
-        if past:
-            heard["context"] = [x for _, x in past[-self.HISTORY_TURNS:]]
-        if heard.get("text"):
-            past.append((now, heard["text"]))
-        self.history[session] = past[-self.HISTORY_TURNS:]
-        if len(self.history) > self.MAX_SESSIONS:                # forget the stalest sessions
-            for k in sorted(self.history, key=lambda k: self.history[k][-1][0] if self.history[k] else 0)[
-                    :len(self.history) - self.MAX_SESSIONS]:
-                del self.history[k]
+        with self._state_lock:
+            past = [(t, x) for t, x in self.history.get(session, []) if now - t < self.HISTORY_S]
+            if past:
+                heard["context"] = [x for _, x in past[-self.HISTORY_TURNS:]]
+            if heard.get("text"):
+                past.append((now, heard["text"]))
+            self.history[session] = past[-self.HISTORY_TURNS:]
+            if len(self.history) > self.MAX_SESSIONS:                # forget the stalest sessions
+                for k in sorted(self.history, key=lambda k: self.history[k][-1][0] if self.history[k] else 0)[
+                        :len(self.history) - self.MAX_SESSIONS]:
+                    del self.history[k]
+
+    def _calibrate(self, session, heard):
+        if not self.calibrate:
+            return heard
+        from .voice import Calibration
+        key = session or ""
+        with self._state_lock:
+            cal = self.calibrations.get(key)
+            if cal is None:
+                cal = Calibration(probs=True)
+                self.calibrations[key] = cal
+                while len(self.calibrations) > self.MAX_SESSIONS:
+                    self.calibrations.popitem(last=False)
+            else:
+                self.calibrations.move_to_end(key)
+            return cal(heard)
 
     def respond(self, audio, n=1, seed=0, session=None):
         """Recorded speech -> what Reachy heard, how it reads the person, and its response motion."""
@@ -109,9 +164,19 @@ class Engine:
 
     def mood(self, session):
         from .mood import Mood
-        if len(self.moods) > self.MAX_SESSIONS:
-            self.moods.clear()
-        return self.moods.setdefault(session or "", Mood())
+        key = session or ""
+        with self._state_lock:
+            if not isinstance(self.moods, OrderedDict):
+                self.moods = OrderedDict(self.moods)
+            m = self.moods.get(key)
+            if m is None:
+                m = Mood()
+                self.moods[key] = m
+                while len(self.moods) > self.MAX_SESSIONS:
+                    self.moods.popitem(last=False)
+            else:
+                self.moods.move_to_end(key)
+            return m
 
     def respond_stream(self, audio, n=1, seed=0, session=None):
         """``_respond_stream`` with a turn id on every stage (for ratings, rmr.feedback) and Reachy's mood
@@ -126,20 +191,27 @@ class Engine:
                                   responder=self.audio_model or self.voice_model or self.responder or "default")
             elif part["stage"] == "done":
                 h = (self.turns.get(tid) or {}).get("heard", {})
-                part["mood"] = self.mood(session).update(part.get("feeling"), h.get("valence"), h.get("arousal"))
+                m = self.mood(session)
+                with self._state_lock:
+                    part["mood"] = m.update(part.get("feeling"), h.get("valence"), h.get("arousal"))
                 self.turns.update(tid, reading=part.get("reading"), mood=part["mood"])
             yield {**part, "turn": tid}
 
     def _respond_stream(self, audio, n=1, seed=0, session=None):
         """Like ``respond``, in stages, so a client can act on each as soon as it exists:
-        ``{"stage": "heard", "heard"}``, then ``{"stage": "motion", "moves", "recipe", "feeling", "idea", ...}`` as
-        soon as the recipe is written (with a v3 student, before the reading), then ``{"stage": "done", "reading"}``."""
+        ``{"stage": "heard", "heard"}``, ``{"stage": "react", ...}``, ``{"stage": "motion", ...}``, then
+        ``{"stage": "done", "reading"}``."""
         from .respond import respond
 
         t0 = time.time()
         if self.audio_model and not self.audio_transcript:    # no need to wait for Whisper: hear in parallel
             yield from self._respond_audio_parallel(audio, n, seed, session, t0)
             return
+        if self.audio_model:
+            lis = self._ensure_listener()
+            if hasattr(lis, "transcribe") and hasattr(lis, "tone"):
+                yield from self._respond_audio_fast(lis, audio, n, seed, session, t0)
+                return
         heard = self.hear(audio, session)
         t1 = time.time()
         yield {"stage": "heard", "heard": {k: v for k, v in heard.items() if k != "probs"},
@@ -148,20 +220,21 @@ class Engine:
             from .voice import load_audio
             yield from self._audio_answer(self.audio_stages(heard, load_audio(audio)), n, seed, t0, t1)
         elif self.voice_model:            # the distilled student: response and recipe in one call
-            from .respond import Student
-            if self.student is None:
-                self.student = Student(self.voice_model)
-            moved = False
-            for early, r in self.student.answers(heard):
-                if not moved:
-                    out = self.generate(r["response"], n=n, seed=seed, recipe=r["recipe"])
-                    out["timing_ms"]["planner"] = int(1000 * (time.time() - t1)) - out["timing_ms"]["generator"]
-                    out["timing_ms"]["first_motion"] = int(1000 * (time.time() - t0))
-                    yield {"stage": "motion", **out, "idea": r["response"], "feeling": r["feeling"]}
-                    moved = True
-                if not early:
-                    yield {"stage": "done", "reading": r["reading"], "feeling": r["feeling"],
-                           "timing_ms": {"total": int(1000 * (time.time() - t0))}}
+            st = self._ensure_student()
+            if hasattr(st, "stages"):
+                yield from self._audio_answer(st.stages(heard), n, seed, t0, t1)
+            else:
+                moved = False
+                for early, r in st.answers(heard):
+                    if not moved:
+                        out = self.generate(r["response"], n=n, seed=seed, recipe=r["recipe"])
+                        out["timing_ms"]["planner"] = int(1000 * (time.time() - t1)) - out["timing_ms"]["generator"]
+                        out["timing_ms"]["first_motion"] = int(1000 * (time.time() - t0))
+                        yield {"stage": "motion", **out, "idea": r["response"], "feeling": r["feeling"]}
+                        moved = True
+                    if not early:
+                        yield {"stage": "done", "reading": r["reading"], "feeling": r["feeling"],
+                               "timing_ms": {"total": int(1000 * (time.time() - t0))}}
         else:
             r = respond(heard, model=self.responder)
             out = self.generate(r["response"], n=n, seed=seed)
@@ -170,29 +243,51 @@ class Engine:
             yield {"stage": "done", "reading": r["reading"], "feeling": r.get("feeling"),
                    "timing_ms": {"total": int(1000 * (time.time() - t0))}}
 
+    def _respond_audio_fast(self, lis, audio, n, seed, session, t0):
+        """Decode audio once, run Whisper first (~140 ms), then run WavLM tone models in the background alongside
+        the audio responder so vLLM starts without waiting for WavLM."""
+        from .voice import load_audio
+
+        wav = load_audio(audio)
+        text = lis.transcribe(wav)
+        t1 = time.time()
+        llm_in = {"text": text}
+        self.remember(session, llm_in)
+        box, sent = {}, []
+
+        def run_tone():
+            h = self._calibrate(session, {**llm_in, **lis.tone(wav)})
+            box["heard"] = h
+
+        th = threading.Thread(target=run_tone, daemon=True)
+        th.start()
+
+        def heard_part(wait=False):
+            if sent or (th.is_alive() and not wait):
+                return
+            th.join()
+            sent.append(1)
+            if "heard" in box:
+                yield {"stage": "heard", "heard": {k: v for k, v in box["heard"].items() if k != "probs"},
+                       "timing_ms": {"listen": int(1000 * (t1 - t0))}}
+
+        stages = self.audio_stages(llm_in, wav)
+        for part in self._audio_answer(stages, n, seed, t0, t1, before_done=lambda: heard_part(wait=True)):
+            yield from heard_part()
+            yield part
+
     def hear(self, audio, session):
         """Whisper + the tone models (rmr.voice), calibrated per session, with the conversation so far as context."""
-        from .voice import Listener
-
-        if self.listener is None:
-            self.listener = Listener(device=voice_device())
-        heard = self.listener.hear(audio)
-        if self.calibrate:
-            from .voice import Calibration
-            if len(self.calibrations) > self.MAX_SESSIONS:
-                self.calibrations.clear()
-            heard = self.calibrations.setdefault(session or "", Calibration(probs=True))(heard)
+        heard = self._ensure_listener().hear(audio)
+        heard = self._calibrate(session, heard)
         self.remember(session, heard)
         return heard
 
     def audio_stages(self, heard, wav):
-        from .audio_responder import AudioStudent
-        if self.audio_student is None:
-            self.audio_student = AudioStudent(self.audio_model)
-        return self.audio_student.stages(heard, wav)
+        return self._ensure_audio_student().stages(heard, wav)
 
     def _audio_answer(self, stages, n, seed, t0, t1, before_done=None):
-        """The audio responder's stages -> react (rmr.react), motion and done parts."""
+        """A responder's stages -> react (rmr.react), motion and done parts."""
         moved = False
         for kind, r in stages:
             if kind == "feeling":         # react at once; the full response follows
@@ -217,10 +312,9 @@ class Engine:
     def _respond_audio_parallel(self, audio, n, seed, session, t0):
         """A transcript-free audio responder starts at once; Whisper and the tone models run alongside (for the
         transcript, the memory and the mood) and their "heard" part is sent when ready, before "done"."""
-        import threading
-
         from .voice import load_audio
 
+        wav = load_audio(audio)
         box, ctx = {}, self.context(session)
         th = threading.Thread(target=lambda: box.update(heard=self.hear(audio, session)), daemon=True)
         th.start()
@@ -235,7 +329,7 @@ class Engine:
                 yield {"stage": "heard", "heard": {k: v for k, v in box["heard"].items() if k != "probs"},
                        "timing_ms": {"listen": int(1000 * (time.time() - t0))}}
 
-        stages = self.audio_stages({"context": ctx, "no_transcript": True}, load_audio(audio))
+        stages = self.audio_stages({"context": ctx, "no_transcript": True}, wav)
         for part in self._audio_answer(stages, n, seed, t0, t0, before_done=lambda: heard_part(wait=True)):
             yield from heard_part()
             yield part
@@ -247,7 +341,8 @@ class Engine:
         idea, recipe = ("", recipe) if recipe else self.plan(prompt)
         t1 = time.time()
         plans = variants(recipe, n, seed=seed, fc=2.0, kdt=0.25)
-        trajs = generate_batch(self.net, self.stats, plans, self.dev, seeds=[seed * 7919 + k for k in range(n)])
+        with self._gen_lock:
+            trajs = generate_batch(self.net, self.stats, plans, self.dev, seeds=[seed * 7919 + k for k in range(n)])
         moves = [self.reach.project(traj_to_move(A, prompt))[0] for A in trajs]
         t2 = time.time()
         return {"prompt": prompt, "idea": idea, "recipe": recipe, "moves": moves,
@@ -284,8 +379,17 @@ def create_app(engine):
 
     @app.post("/api/respond")
     async def respond(request: Request, n: int = 1, seed: int = 0, stream: bool = False, session: str = ""):
-        audio = await request.body()
-        if not 1000 < len(audio) < 8_000_000:
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) >= MAX_AUDIO_UPLOAD:
+            raise HTTPException(413, "send a WAV recording between 0.1 s and about 4 minutes")
+        chunks, total = [], 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total >= MAX_AUDIO_UPLOAD:
+                raise HTTPException(413, "send a WAV recording between 0.1 s and about 4 minutes")
+            chunks.append(chunk)
+        audio = b"".join(chunks)
+        if not 1000 < len(audio) < MAX_AUDIO_UPLOAD:
             raise HTTPException(422, "send a WAV recording between 0.1 s and about 4 minutes")
         if stream:                      # newline-delimited JSON, one line per stage (Engine.respond_stream)
             import json
@@ -308,7 +412,7 @@ def create_app(engine):
 
     class Feedback(BaseModel):
         turn: str = Field(min_length=1, max_length=40)
-        rating: int = Field(ge=-1, le=1)
+        rating: Literal[-1, 1]
         save_audio: bool = False
         note: str = Field("", max_length=500)
 
@@ -320,7 +424,7 @@ def create_app(engine):
         turn = engine.turns.get(f.turn)
         if turn is None:
             raise HTTPException(404, "unknown or expired turn")
-        engine.feedback.add(turn, f.rating, f.save_audio, f.note)
+        engine.feedback.add(turn, f.rating, f.save_audio, f.note, turns=engine.turns)
         return {"ok": True}
 
     class Clip(BaseModel):
@@ -345,7 +449,9 @@ def create_app(engine):
     def mood(session: str = ""):
         """Reachy's current mood in this conversation (rmr.mood), decayed to now."""
         from .mood import label
-        st = engine.mood(session[:64] or None).state()
+        m = engine.mood(session[:64] or None)
+        with engine._state_lock:
+            st = m.state()
         return {**st, "label": label(st)}
 
     @app.get("/api/idle")
@@ -354,8 +460,12 @@ def create_app(engine):
         import random
 
         from .idle import pick
-        mood = engine.mood(session[:64] or None).state() if session else None
-        name, recipe = pick(silence, random.Random(seed), mood)
+        st = None
+        if session:
+            m = engine.mood(session[:64] or None)
+            with engine._state_lock:
+                st = m.state()
+        name, recipe = pick(silence, random.Random(seed), st)
         out = await run_in_threadpool(engine.generate, name, 1, seed, recipe)
         return {**out, "idea": name}
 
@@ -384,12 +494,12 @@ def main():
                     help="distilled responder (one local call: response + recipe), e.g. mszarski/reachy-voice:student/v8-dpo")
     ap.add_argument("--audio-model", default=os.environ.get("AUDIO_MODEL"),
                     help="audio-native responder (rmr.audio_responder; hears the voice itself), e.g. "
-                         "mszarski/reachy-voice:audio/student/v1, or a vLLM URL http://host:port/v1#model; "
+                         "mszarski/reachy-voice:audio/student/v2, or a vLLM URL http://host:port/v1#model; "
                          "takes precedence over --voice-model")
-    ap.add_argument("--audio-no-transcript", action="store_true", default=bool(os.environ.get("AUDIO_NO_TRANSCRIPT")),
+    ap.add_argument("--audio-no-transcript", action="store_true", default=_env_bool("AUDIO_NO_TRANSCRIPT"),
                     help="the audio responder was trained without the transcript (v3): start it at once, Whisper "
                          "running alongside")
-    ap.add_argument("--preload-voice", action="store_true", default=bool(os.environ.get("PRELOAD_VOICE")),
+    ap.add_argument("--preload-voice", action="store_true", default=_env_bool("PRELOAD_VOICE"),
                     help="load the voice models at startup (in the background) instead of on the first /api/respond")
     ap.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=None,
                     help="correct the voice readings per session (attribute levels and category priors) toward what "
@@ -409,8 +519,7 @@ def main():
     import uvicorn
 
     if a.calibrate is None:
-        env = os.environ.get("CALIBRATE_VOICE")
-        a.calibrate = env not in ("0", "false", "") if env is not None else bool(a.voice_model or a.audio_model)
+        a.calibrate = _env_bool("CALIBRATE_VOICE", default=bool(a.voice_model or a.audio_model))
     engine = Engine(a.ckpt, a.model, a.planner, a.responder, a.voice_model, calibrate=a.calibrate,
                     audio_model=a.audio_model)
     engine.audio_transcript = not a.audio_no_transcript
@@ -426,18 +535,12 @@ def main():
             path = hf_hub_download(f"{owner}/{repo}", fname)
         engine.listener_weights = path
     if a.preload_voice:
-        import threading
-
-        from .voice import Listener
-
         def _load():
-            engine.listener = Listener(device=voice_device())
-            if engine.audio_model and engine.audio_student is None:
-                from .audio_responder import AudioStudent
-                engine.audio_student = AudioStudent(engine.audio_model)
-            elif engine.voice_model and engine.student is None:
-                from .respond import Student
-                engine.student = Student(engine.voice_model)
+            engine._ensure_listener()
+            if engine.audio_model:
+                engine._ensure_audio_student()
+            elif engine.voice_model:
+                engine._ensure_student()
             print(f"voice models loaded on {voice_device()}", flush=True)
         threading.Thread(target=_load, daemon=True).start()
     uvicorn.run(create_app(engine), host=a.host, port=a.port)

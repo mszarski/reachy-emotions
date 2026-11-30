@@ -22,13 +22,16 @@ def main():
     ap.add_argument("--responder", help="LLM deciding the response (default: --model)")
     ap.add_argument("--planner", help="fine-tuned planner (dir or Hub repo id) instead of the zero-shot LLM")
     ap.add_argument("--voice-model", help="distilled responder: response + recipe in one local call "
-                                          "(e.g. mszarski/reachy-voice:student/v3)")
+                                          "(e.g. mszarski/reachy-voice:student/v8-dpo)")
+    ap.add_argument("--audio-model", help="audio-native responder (e.g. mszarski/reachy-voice:audio/student/v2)")
+    ap.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--variants", type=int, default=2)
     ap.add_argument("--render", action="store_true")
     a = ap.parse_args()
     from .server import Engine
 
-    eng = Engine(a.ckpt, a.model, a.planner, a.responder, a.voice_model)
+    cal = bool(a.voice_model or a.audio_model) if a.calibrate is None else a.calibrate
+    eng = Engine(a.ckpt, a.model, a.planner, a.responder, a.voice_model, calibrate=cal, audio_model=a.audio_model)
     with open(a.audio, "rb") as f:
         r = eng.respond(f.read(), n=a.variants)
     mdir = os.path.join(a.out, "motions")

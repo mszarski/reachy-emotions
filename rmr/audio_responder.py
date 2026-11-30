@@ -69,7 +69,9 @@ def voxtral_inputs(proc, ex, wav):
 
 class AudioStudent:
     def __init__(self, path, max_tokens=400):
-        self.max_tokens = max_tokens
+        import threading
+
+        self.max_tokens, self._lock = max_tokens, threading.Lock()
         if path.startswith(("http://", "https://")):
             self.url, _, self.model = path.partition("#")
             return
@@ -99,18 +101,19 @@ class AudioStudent:
 
         from transformers import TextIteratorStreamer
 
-        if self.family == "voxtral":
-            enc = voxtral_inputs(self.proc, heard, wav).to(self.dev)
-        else:
-            text = self.proc.apply_chat_template(conversation(heard), add_generation_prompt=True, tokenize=False)
-            enc = self.proc(text=[text], audio=[wav[:16000 * 30]], sampling_rate=16000, return_tensors="pt").to(self.dev)
-        enc["input_features"] = enc["input_features"].to(self.dt)
-        streamer = TextIteratorStreamer(self.proc.tokenizer, skip_prompt=True, skip_special_tokens=True)
-        kw = dict(**enc, max_new_tokens=self.max_tokens, do_sample=False, streamer=streamer)
-        th = Thread(target=lambda: self.torch.no_grad()(self.m.generate)(**kw), daemon=True)
-        th.start()
-        yield from streamer
-        th.join()
+        with self._lock:
+            if self.family == "voxtral":
+                enc = voxtral_inputs(self.proc, heard, wav).to(self.dev)
+            else:
+                text = self.proc.apply_chat_template(conversation(heard), add_generation_prompt=True, tokenize=False)
+                enc = self.proc(text=[text], audio=[wav[:16000 * 30]], sampling_rate=16000, return_tensors="pt").to(self.dev)
+            enc["input_features"] = enc["input_features"].to(self.dt)
+            streamer = TextIteratorStreamer(self.proc.tokenizer, skip_prompt=True, skip_special_tokens=True)
+            kw = dict(**enc, max_new_tokens=self.max_tokens, do_sample=False, streamer=streamer)
+            th = Thread(target=lambda: self.torch.no_grad()(self.m.generate)(**kw), daemon=True)
+            th.start()
+            yield from streamer
+            th.join()
 
     def _stream_http(self, heard, wav):
         """vLLM's OpenAI-compatible chat API, the audio inline as base64 WAV (``input_audio``)."""

@@ -122,6 +122,8 @@ def test_hfjob_uploads_the_whole_package():
     import glob
     import os
 
+    import pytest
+    pytest.importorskip("huggingface_hub")
     from huggingface_hub.utils import filter_repo_objects
 
     from rmr.planner import hfjob

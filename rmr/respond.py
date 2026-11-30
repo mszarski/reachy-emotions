@@ -116,7 +116,9 @@ class Student:
     ``http://localhost:8080/v1`` (llama-server) or ``http://localhost:11434/v1#reachy-voice`` (Ollama, ``#model``)."""
 
     def __init__(self, path, max_tokens=400, temperature=0.0):
-        self.temperature = temperature
+        import threading
+
+        self.temperature, self._lock = temperature, threading.Lock()
         if path.startswith(("http://", "https://")):
             self.url, _, self.model = path.partition("#")
             self.max_tokens = max_tokens
@@ -131,7 +133,8 @@ class Student:
         self.torch, self.max_tokens = torch, max_tokens
         self.tok = AutoTokenizer.from_pretrained(path)
         dev = "cuda" if torch.cuda.is_available() else "cpu"
-        self.m = lm_class(path).from_pretrained(path, dtype=torch.bfloat16).to(dev).eval()
+        dt = torch.bfloat16 if dev == "cuda" else torch.float32
+        self.m = lm_class(path).from_pretrained(path, dtype=dt).to(dev).eval()
 
     def stream(self, heard):
         """Yield the answer text as it grows (one chunk per token or so)."""
@@ -157,38 +160,50 @@ class Student:
 
         from transformers import TextIteratorStreamer
 
-        text = self.tok.apply_chat_template(student_messages(heard), tokenize=False, add_generation_prompt=True,
-                                            enable_thinking=False)
-        enc = self.tok(text, return_tensors="pt").to(self.m.device)
-        streamer = TextIteratorStreamer(self.tok, skip_prompt=True, skip_special_tokens=True)
-        sampling = {"do_sample": True, "temperature": self.temperature} if self.temperature else {"do_sample": False}
-        kw = dict(**enc, max_new_tokens=self.max_tokens, **sampling, streamer=streamer,
-                  pad_token_id=self.tok.pad_token_id or self.tok.eos_token_id)
-        th = Thread(target=lambda: self.torch.no_grad()(self.m.generate)(**kw), daemon=True)
-        th.start()
-        yield from streamer
-        th.join()
+        with self._lock:
+            text = self.tok.apply_chat_template(student_messages(heard), tokenize=False, add_generation_prompt=True,
+                                                enable_thinking=False)
+            enc = self.tok(text, return_tensors="pt").to(self.m.device)
+            streamer = TextIteratorStreamer(self.tok, skip_prompt=True, skip_special_tokens=True)
+            sampling = {"do_sample": True, "temperature": self.temperature} if self.temperature else {"do_sample": False}
+            kw = dict(**enc, max_new_tokens=self.max_tokens, **sampling, streamer=streamer,
+                      pad_token_id=self.tok.pad_token_id or self.tok.eos_token_id)
+            th = Thread(target=lambda: self.torch.no_grad()(self.m.generate)(**kw), daemon=True)
+            th.start()
+            yield from streamer
+            th.join()
 
     def _generate(self, heard):
         return "".join(self.stream(heard))
 
-    def answers(self, heard):
-        """Yield ``(early, answer)``: once the recipe is complete (``early=True``; feeling, response and recipe
-        only, if they come first, as in v3), then the full answer. Raises ``ValueError`` without a valid recipe."""
-        text, sent = "", False
+    def stages(self, heard):
+        """Yield ``("feeling", word)`` as soon as the feeling is written, then ``("early", answer)`` once the recipe
+        is complete (if it comes before ``reading``), then ``("final", answer)``."""
+        from .planner.llm import parse_json
+
+        text, felt, sent = "", False, False
         for chunk in self.stream(heard):
             text += chunk
             if not sent:
                 got = partial_fields(text)
+                if not felt and "feeling" in got:
+                    felt = True
+                    f = str(got["feeling"]).lower()
+                    yield "feeling", f if f in FEELINGS else "neutral"
                 if {"feeling", "recipe"} <= got.keys() and "reading" not in got and _valid_recipe(got["recipe"]):
                     sent = True
-                    yield True, _clean(got)
-        from .planner.llm import parse_json
-
+                    yield "early", _clean(got)
         d = parse_json(text)
         if not _valid_recipe(d.get("recipe")):
             raise ValueError("the voice model did not produce a valid recipe")
-        yield False, _clean(d)
+        yield "final", _clean(d)
+
+    def answers(self, heard):
+        """Yield ``(early, answer)``: once the recipe is complete (``early=True``; feeling, response and recipe
+        only, if they come first, as in v3+), then the full answer. Raises ``ValueError`` without a valid recipe."""
+        for kind, x in self.stages(heard):
+            if kind != "feeling":
+                yield kind == "early", x
 
     def __call__(self, heard):
         return list(self.answers(heard))[-1][1]

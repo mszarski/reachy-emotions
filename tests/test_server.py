@@ -246,3 +246,81 @@ def test_transcript_free_audio_responder_starts_before_whisper_ends(client, monk
     assert seen[0] == {"context": [], "no_transcript": True}
     assert seen[1]["context"] == ["I got the job!"]           # the first turn's transcript became memory
     assert parts[-1]["stage"] == "done" and parts[-1]["mood"]["valence"] < 0.5  # mood still follows (sad answers)
+
+
+def test_audio_responder_starts_before_wavlm_tone_finishes(client, monkeypatch):
+    import json
+    import time
+
+    import numpy as np
+
+    from rmr import voice
+
+    class SplitListener:
+        def __init__(self):
+            self.decodes = 0
+
+        def transcribe(self, wav):
+            return "That made my day!"
+
+        def tone(self, wav):
+            time.sleep(0.45)
+            return {"emotion": "happy", "confidence": 0.9, "probs": {}, "valence": 0.9, "arousal": 0.8}
+
+    def load_once(b):
+        lis.decodes += 1
+        return np.zeros(len(b) // 2, np.float32)
+
+    eng = client.app.state.engine
+    lis, st = SplitListener(), _AudioStudent()
+    eng.listener, eng.audio_model, eng.audio_student, eng.audio_transcript = lis, "fake-audio", st, True
+    eng.history, eng.moods = {}, {}
+    monkeypatch.setattr(voice, "load_audio", load_once)
+    try:
+        parts = [json.loads(x) for x in client.post("/api/respond?stream=1&session=fast", content=b"\0" * 4000)
+                 .text.splitlines()]
+    finally:
+        eng.audio_model, eng.audio_student = None, None
+    stages = [p["stage"] for p in parts]
+    assert lis.decodes == 1                                         # WAV decoded once, not twice
+    assert stages.index("react") < stages.index("heard") < stages.index("done")
+    assert parts[stages.index("react")]["timing_ms"]["react"] < 400  # reacted without waiting on 0.45 s WavLM
+    assert st.got == [("That made my day!", 2000)]
+    assert parts[-1]["mood"]["valence"] < 0                         # mood still got calibrated tone + feeling
+
+
+def test_text_student_streams_instant_reaction_and_env_bool(client, monkeypatch):
+    import json
+
+    from rmr.respond import Student
+
+    st = Student.__new__(Student)
+    ans = json.dumps({"feeling": "happy", "response": "joy. You perk up.",
+                      "recipe": "go .3 e=-5 p=-5 z=8 E=2 | hold .8", "reading": "Cheerful."})
+    st.stream = lambda heard: (ans[i:i + 6] for i in range(0, len(ans), 6))
+    eng = client.app.state.engine
+    eng.listener, eng.voice_model, eng.student = _Heard(), "fake", st
+    parts = [json.loads(x) for x in client.post("/api/respond?stream=1", content=b"\0" * 2000).text.splitlines()]
+    assert [p["stage"] for p in parts] == ["heard", "react", "motion", "done"]
+    assert parts[1]["feeling"] == "happy" and parts[1]["moves"]
+
+    monkeypatch.setenv("PRELOAD_VOICE", "0")
+    assert server._env_bool("PRELOAD_VOICE") is False
+    monkeypatch.setenv("PRELOAD_VOICE", "false")
+    assert server._env_bool("PRELOAD_VOICE") is False
+    monkeypatch.setenv("PRELOAD_VOICE", "1")
+    assert server._env_bool("PRELOAD_VOICE") is True
+
+
+def test_feedback_rejects_zero_rating_and_caps_buffered_audio(client, tmp_path):
+    from rmr.feedback import FeedbackLog, Turns
+
+    eng = client.app.state.engine
+    eng.feedback = FeedbackLog(str(tmp_path))
+    tid = eng.turns.new("s", b"\2" * 2000)
+    assert client.post("/api/feedback", json={"turn": tid, "rating": 0}).status_code == 422
+
+    turns = Turns(max_turns=10, max_audio_bytes=5000)
+    ids = [turns.new("s", b"x" * 2000) for _ in range(5)]
+    assert turns.audio_bytes <= 5000
+    assert turns.get(ids[0]).get("_audio") is None and turns.get(ids[-1])["_audio"] == b"x" * 2000

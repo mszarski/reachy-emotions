@@ -42,10 +42,10 @@ def test_respond_builds_a_planner_prompt_and_trusts_words_in_the_prompt():
 
 def test_respond_endpoint(monkeypatch):
     pytest.importorskip("fastapi")
+    torch = pytest.importorskip("torch")
     import os
     import tempfile
 
-    import torch
     from fastapi.testclient import TestClient
 
     import rmr.respond

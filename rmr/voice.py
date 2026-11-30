@@ -110,8 +110,9 @@ class EmotionModel:
         import torch
 
         self.name, self.torch, self.device = name, torch, device
+        self.dt = torch.float16 if str(device).startswith("cuda") else torch.float32
         if name in ("msp", "msp-dims"):
-            self.m = _msp_model(MODELS[name]).to(device)
+            self.m = _msp_model(MODELS[name]).to(device=device, dtype=self.dt)
             self.labels = self.m.labels
         elif name == "speechbrain":
             from speechbrain.inference.interfaces import foreign_class
@@ -132,8 +133,9 @@ class EmotionModel:
         torch = self.torch
         with torch.no_grad():
             if self.name in ("msp", "msp-dims"):
-                x = torch.tensor((wav - self.m.mean) / (self.m.std + 1e-6)).unsqueeze(0).to(self.device)
-                out = self.m(x)[0].cpu()
+                x = torch.as_tensor((wav - self.m.mean) / (self.m.std + 1e-6), dtype=self.dt,
+                                    device=self.device).unsqueeze(0)
+                out = self.m(x)[0].float().cpu()
                 if self.name == "msp-dims":       # attributes, roughly 0..1
                     return {k: float(v) for k, v in zip(self.labels, out)}
                 p = torch.softmax(out, -1)
@@ -227,6 +229,8 @@ class Listener:
         """``asr``: the speech-to-text model; by default Whisper-large-v3-turbo in fp16 on a GPU (more accurate than
         Whisper-small and about twice as fast there: 7.3 vs 8.4% WER, 0.14 vs 0.23 s per clip on an L4,
         scripts/asr_bench.py) and Whisper-small on a CPU."""
+        import threading
+
         import torch
         from transformers import pipeline
 
@@ -236,13 +240,22 @@ class Listener:
                             dtype=torch.float16 if gpu else torch.float32)
         self.emo = EmotionModel(emotion, device=device)
         self.dims = EmotionModel("msp-dims", device=device) if dims else None
+        self._asr_lock, self._tone_lock = threading.Lock(), threading.Lock()
+
+    def transcribe(self, wav):
+        with self._asr_lock:
+            return self.asr({"raw": wav, "sampling_rate": SR},
+                            generate_kwargs={"language": "en", "task": "transcribe"})["text"].strip()
+
+    def tone(self, wav):
+        with self._tone_lock:
+            probs = self.emo.predict(wav)
+            top = max(probs, key=probs.get)
+            out = {"emotion": top, "confidence": probs[top], "probs": probs, "seconds": len(wav) / SR}
+            if self.dims:
+                out.update(self.dims.predict(wav))
+            return out
 
     def hear(self, src):
         wav = load_audio(src)
-        text = self.asr({"raw": wav, "sampling_rate": SR}, generate_kwargs={"language": "en", "task": "transcribe"})["text"].strip()
-        probs = self.emo.predict(wav)
-        top = max(probs, key=probs.get)
-        out = {"text": text, "emotion": top, "confidence": probs[top], "probs": probs, "seconds": len(wav) / SR}
-        if self.dims:
-            out.update(self.dims.predict(wav))
-        return out
+        return {"text": self.transcribe(wav), **self.tone(wav)}

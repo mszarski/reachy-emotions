@@ -25,14 +25,21 @@ sdk: docker
 app_port: 7860
 pinned: false
 license: apache-2.0
-short_description: Type a prompt, watch Reachy Mini perform it in 3D
+short_description: Talk to Reachy Mini or type a prompt and watch it answer in 3D
 ---
 
-Type what Reachy Mini should express, or hold the mic button and talk to it, and watch it listen and respond in 3D.
-Speech: Whisper and speech-emotion models hear the words and the tone, and a fine-tuned 4B voice student answers with
-a response and a motion recipe. Typed prompts: a zero-shot LLM planner writes the recipe. A 21.8M flow-matching
-generator turns it into 25 Hz motion, and every frame is projected onto what the robot can reach. Source: rmr/server.py in github.com/mszarski/reachy-emotions.
+Hold the mic button (or tap Hands-free) and talk to Reachy Mini, or type what it should express, and watch it listen
+and respond in 3D. {voice_desc} Typed prompts: a zero-shot LLM planner writes the recipe. A 21.8M flow-matching
+generator turns it into 25 Hz motion, and every frame is projected onto what the robot can physically reach.
+Source: `rmr/server.py` in github.com/mszarski/reachy-emotions.
 """
+
+
+def _del_var(api, repo, key):
+    try:
+        api.delete_space_variable(repo, key)
+    except Exception:
+        pass
 
 
 def main():
@@ -50,8 +57,8 @@ def main():
     ap.add_argument("--feedback-repo", default="mszarski/reachy-feedback",
                     help="private HF dataset the thumbs up / down (rmr.feedback) are pushed to")
     ap.add_argument("--audio-model", default=None,
-                    help="audio-native responder (rmr.audio_responder), e.g. mszarski/reachy-voice:audio/student/v1; "
-                         "replaces the text responder (no llama.cpp), needs a GPU with ~20 GB")
+                    help="audio-native responder (rmr.audio_responder), e.g. mszarski/reachy-voice:audio/student/v2; "
+                         "replaces the text responder (no llama.cpp), needs a GPU with ~20 GB or --vllm")
     ap.add_argument("--audio-no-transcript", action="store_true",
                     help="the audio model was trained without the transcript (v3): the server starts it at once")
     ap.add_argument("--vllm", action="store_true",
@@ -71,16 +78,13 @@ def main():
     if a.voice_model:
         api.add_space_variable(a.repo, "VOICE_MODEL", a.voice_model)
     else:
-        api.delete_space_variable(a.repo, "VOICE_MODEL")
+        _del_var(api, a.repo, "VOICE_MODEL")
     api.add_space_variable(a.repo, "FEEDBACK_DIR", "/tmp/feedback")
     if a.feedback_repo:
         api.create_repo(a.feedback_repo, repo_type="dataset", private=True, exist_ok=True)
         api.add_space_variable(a.repo, "FEEDBACK_REPO", a.feedback_repo)
     for k in ("AUDIO_MODEL", "AUDIO_VLLM", "AUDIO_NO_TRANSCRIPT"):
-        try:
-            api.delete_space_variable(a.repo, k)
-        except Exception:
-            pass
+        _del_var(api, a.repo, k)
     if a.audio_model:
         api.add_space_variable(a.repo, "AUDIO_VLLM" if a.vllm else "AUDIO_MODEL", a.audio_model)
         if a.audio_no_transcript:
@@ -89,11 +93,16 @@ def main():
     if a.gguf:
         api.add_space_variable(a.repo, "LLAMA_GGUF", a.gguf)
     else:
-        api.delete_space_variable(a.repo, "LLAMA_GGUF")
+        _del_var(api, a.repo, "LLAMA_GGUF")
     if a.hardware:
         api.request_space_hardware(a.repo, a.hardware, sleep_time=a.sleep)
     elif a.sleep:
         api.set_space_sleep_time(a.repo, a.sleep)
+    voice_desc = ("Speech: Whisper transcribes the words and a fine-tuned Qwen2-Audio-7B responder hears the voice "
+                  "recording directly to answer with an instant reaction and a motion recipe."
+                  if a.audio_model else
+                  "Speech: Whisper and speech-emotion models hear the words and tone, and a fine-tuned 4B voice "
+                  "student answers with an instant reaction and a motion recipe.")
     with tempfile.TemporaryDirectory() as d:
         shutil.copytree(os.path.join(ROOT, "rmr"), os.path.join(d, "rmr"), ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(os.path.join(ROOT, "visualizer"), os.path.join(d, "visualizer"))
@@ -102,7 +111,7 @@ def main():
         shutil.copy(os.path.join(ROOT, "deploy", "Dockerfile.vllm" if a.vllm else "Dockerfile"), os.path.join(d, "Dockerfile"))
         shutil.copy(os.path.join(ROOT, "deploy", "start.sh"), d)
         with open(os.path.join(d, "README.md"), "w") as fh:
-            fh.write(CARD)
+            fh.write(CARD.format(voice_desc=voice_desc))
         api.upload_folder(folder_path=d, repo_id=a.repo, repo_type="space", commit_message="Deploy live server")
     print(f"https://huggingface.co/spaces/{a.repo}")
 
