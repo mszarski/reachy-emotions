@@ -279,7 +279,8 @@ def mine_anxious(a):
     for p in a.exclude:
         if os.path.exists(p):
             exclude |= {json.loads(x)["clip"] for x in open(p)}
-    dt_all = [r for r in scan_dailytalk() if not held_out_dailytalk(r["conversation_id"]) and r["clip"] not in exclude
+    dt_all = [{k: v for k, v in r.items() if k != "eval"}
+              for r in scan_dailytalk() if not held_out_dialog(r["conversation_id"]) and r["clip"] not in exclude
               and ANXIOUS_RE.search(r["text"])]
     for r in dt_all:
         r["feeling"], r["label"] = None, None
