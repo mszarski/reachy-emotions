@@ -144,3 +144,40 @@ def test_generator_cli_projects_puppet_clips_and_defaults_to_v2_simplify(tmp_pat
     for _, m in got:
         for f in m["set_target_data"]:
             assert R.reachable(np.array(f["head"]), f.get("body_yaw", 0.0))
+
+
+def test_prefer_whisper_transcript_dropout_and_repeated_sft_flags(tmp_path, monkeypatch):
+    import soundfile as sf
+
+    import audio_llm
+
+    voiced = tmp_path / "voiced"
+    voiced.mkdir()
+    sf.write(voiced / "s1.wav", np.zeros(8000, np.float32), 16000)
+    (voiced / "check.jsonl").write_text(json.dumps({"clip": "s1", "wer": 0.05, "heard": "Whisper heard s1"}) + "\n")
+
+    heard = tmp_path / "heard.jsonl"
+    heard.write_text(
+        json.dumps({"clip": "s1", "text": "Script s1!"}) + "\n"
+        + json.dumps({"clip": "dt_1_0_0", "audio": "dailytalk:data/train.parquet:1_0_0",
+                      "text": "Script dt!", "whisper_text": "Whisper heard dt"}) + "\n"
+    )
+    ans = json.dumps({"feeling": "happy", "response": "Warm nod.", "recipe": "go .5 p=-5 E=1", "reading": "Cheerful."})
+    sft1, sft2 = tmp_path / "sft1", tmp_path / "sft2"
+    sft1.mkdir(); sft2.mkdir()
+    (sft1 / "train.jsonl").write_text(json.dumps({"clip": "s1", "label": "happy", "messages": [{"role": "assistant", "content": ans}]}) + "\n")
+    (sft1 / "val.jsonl").write_text("")
+    (sft2 / "train.jsonl").write_text(json.dumps({"clip": "dt_1_0_0", "label": "happy", "messages": [{"role": "assistant", "content": ans}]}) + "\n")
+    (sft2 / "val.jsonl").write_text("")
+
+    out = tmp_path / "built"
+    monkeypatch.setattr("sys.argv", [
+        "audio_llm.py", "build", "--sft", str(sft1), "--sft", str(sft2),
+        "--heard", str(heard), "--voiced", str(voiced), "--prefer-whisper", "--distract", "0.0", "--out", str(out),
+    ])
+    audio_llm.main()
+    by_clip = {r["clip"]: r for r in map(json.loads, (out / "train.jsonl").read_text().splitlines())}
+    assert set(by_clip) == {"s1", "dt_1_0_0"}
+    assert by_clip["s1"]["text"] == "Whisper heard s1"
+    assert by_clip["dt_1_0_0"]["text"] == "Whisper heard dt"
+

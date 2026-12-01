@@ -266,6 +266,36 @@ def build(a):
         print(f"{name}: {len(rows)} rows {srcs} feelings={counts} -> {p}", flush=True)
 
 
+ANXIOUS_RE = re.compile(
+    r"\b(worr(?:y|ied|ying)|nervous|afraid|scared|anxious|stress(?:ed|ful)?|panic|terrified|uneasy|"
+    r"dread|overwhelm(?:ed|ing)?|what if|not sure|unsure|hesitant|risky|trouble|deadline|uh[- ]oh)\b", re.I
+)
+
+
+def mine_anxious(a):
+    """Mine candidate worried/uncertain training turns (held-out dialogues/meetings strictly excluded) with ``feeling=None``
+    so unhinted Kimi-K3 keeps only genuine ``anxious`` conversational examples."""
+    exclude = set()
+    for p in a.exclude:
+        if os.path.exists(p):
+            exclude |= {json.loads(x)["clip"] for x in open(p)}
+    dt_all = [r for r in scan_dailytalk() if not held_out_dailytalk(r["conversation_id"]) and r["clip"] not in exclude
+              and ANXIOUS_RE.search(r["text"])]
+    for r in dt_all:
+        r["feeling"], r["label"] = None, None
+    ami_tr, _ = scan_ami(n_train=a.ami_scan, n_eval=0, train_shards=a.ami_shards, eval_shards=0, seed=a.seed)
+    ami_cand = [r for r in ami_tr if r["clip"] not in exclude and ANXIOUS_RE.search(r["text"])]
+    rng = random.Random(a.seed)
+    rng.shuffle(dt_all)
+    rng.shuffle(ami_cand)
+    rows = (dt_all[:a.max_dt] + ami_cand[:a.max_ami])
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    with open(a.out, "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+    print(f"anxious candidates: {len(rows)} ({min(len(dt_all), a.max_dt)} dailytalk, "
+          f"{min(len(ami_cand), a.max_ami)} ami) -> {a.out}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -281,8 +311,16 @@ def main():
     b.add_argument("--hear", action="store_true", help="run Whisper + calibrated WavLM tone models on each clip")
     b.add_argument("--device", default=None)
     b.add_argument("--seed", type=int, default=0)
+    m = sub.add_parser("anxious")
+    m.add_argument("--out", required=True)
+    m.add_argument("--exclude", nargs="*", default=[])
+    m.add_argument("--max-dt", type=int, default=450)
+    m.add_argument("--max-ami", type=int, default=250)
+    m.add_argument("--ami-scan", type=int, default=6000)
+    m.add_argument("--ami-shards", type=int, default=16)
+    m.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
-    build(a)
+    {"build": build, "anxious": mine_anxious}[a.cmd](a)
 
 
 if __name__ == "__main__":

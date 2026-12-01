@@ -206,12 +206,22 @@ def build(a):
             heard[d["clip"]] = d
     order = a.order.split(",")
     rng = random.Random(0)
-    pool = [h["text"] for h in heard.values() if not h["clip"].startswith("t_") and h.get("text")]
-    bad = set()
+    bad, whisper_map = set(), {}
     if a.voiced:
         check = os.path.join(a.voiced, "check.jsonl")
         if os.path.exists(check):
-            bad = {r["clip"] for r in map(json.loads, open(check)) if r["wer"] > a.max_wer}
+            for cr in map(json.loads, open(check)):
+                if cr["wer"] > a.max_wer:
+                    bad.add(cr["clip"])
+                elif cr.get("heard"):
+                    whisper_map[cr["clip"]] = cr["heard"]
+
+    def row_text(cid, h):
+        if getattr(a, "prefer_whisper", False):
+            return h.get("whisper_text") or whisper_map.get(cid) or h["text"]
+        return h["text"]
+
+    pool = [row_text(cid, h) for cid, h in heard.items() if not cid.startswith("t_") and h.get("text")]
     os.makedirs(a.out, exist_ok=True)
     for split in ("train", "val"):
         rows, skipped = [], Counter()
@@ -237,7 +247,7 @@ def build(a):
                 context = h.get("context") or []
                 if not context and split == "train" and pool and rng.random() < a.distract:
                     context = rng.sample(pool, min(len(pool), rng.choice([1, 2])))
-                rows.append({"clip": r["clip"], "label": r["label"], "audio": audio, "text": h["text"],
+                rows.append({"clip": r["clip"], "label": r["label"], "audio": audio, "text": row_text(r["clip"], h),
                              "context": context, "answer": json.dumps({k: ans[k] for k in order}),
                              **({"no_transcript": True} if a.no_transcript else {})})
         if split == "train":
@@ -289,13 +299,19 @@ def collate_voxtral(proc):
     return collate
 
 
-def collate_fn(proc):
+def collate_fn(proc, transcript_dropout=0.0, seed=0):
+    import random
     import torch
 
+    rng = random.Random(seed)
+
     def collate(batch):
-        prompts = [proc.apply_chat_template(conversation(ex), add_generation_prompt=True, tokenize=False) for ex in batch]
-        fulls = [p + ex["answer"] + "<|im_end|>\n" for p, ex in zip(prompts, batch)]
-        wavs = [ex["wav"] for ex in batch]
+        exs = [({**ex, "no_transcript": True}
+                if transcript_dropout > 0 and not ex.get("_eval") and rng.random() < transcript_dropout else ex)
+               for ex in batch]
+        prompts = [proc.apply_chat_template(conversation(ex), add_generation_prompt=True, tokenize=False) for ex in exs]
+        fulls = [p + ex["answer"] + "<|im_end|>\n" for p, ex in zip(prompts, exs)]
+        wavs = [ex["wav"] for ex in exs]
         enc = proc(text=fulls, audio=wavs, sampling_rate=16000, return_tensors="pt", padding=True)
         n_prompt = [int(proc(text=[p], audio=[w], sampling_rate=16000, return_tensors="pt")["attention_mask"].sum())
                     for p, w in zip(prompts, wavs)]
@@ -342,15 +358,31 @@ def train(a):
     model = cls.from_pretrained(model_path, dtype=torch.bfloat16 if gpu else torch.float32)
     model.config.use_cache = False
     targets = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
-    if a.encoder_lora:           # also adapt the audio encoder (a model that does not hear tone yet must learn to)
+    top_n = getattr(a, "encoder_top_layers", 0)
+    if a.encoder_lora:           # adapt every audio_tower layer
         targets = (r".*(language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)"
                    r"|audio_tower.*\.(q_proj|k_proj|v_proj|out_proj|fc1|fc2))$")
+    elif top_n > 0:              # adapt only the top N prosodic/semantic layers of audio_tower
+        n_enc = model.config.audio_config.encoder_layers
+        lre = "|".join(str(i) for i in range(max(0, n_enc - top_n), n_enc))
+        targets = (rf".*(language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)"
+                   rf"|audio_tower\.layers\.({lre})\..*\.(q_proj|k_proj|v_proj|out_proj|fc1|fc2))$")
     model = get_peft_model(model, LoraConfig(r=a.r, lora_alpha=a.r, lora_dropout=0.0, target_modules=targets,
                                              task_type="CAUSAL_LM"))
     model.print_trainable_parameters()
     tr, va = AudioRows(os.path.join(a.data, "train.jsonl"), a.voiced), AudioRows(os.path.join(a.data, "val.jsonl"), a.voiced)
+    va.rows = [{**r, "_eval": True} for r in va.rows]
     if a.max_rows:
         tr.rows, tr.wav = tr.rows[:a.max_rows], tr.wav[:a.max_rows]
+    enc_lr = getattr(a, "encoder_lr", None)
+    optimizers = (None, None)
+    if (a.encoder_lora or top_n > 0) and enc_lr and enc_lr != a.lr:
+        enc_params = [p for n, p in model.named_parameters() if p.requires_grad and "audio_tower" in n]
+        llm_params = [p for n, p in model.named_parameters() if p.requires_grad and "audio_tower" not in n]
+        print(f"Differential LR: {len(llm_params)} LLM tensors @ {a.lr:g}, {len(enc_params)} audio_tower tensors @ {enc_lr:g}",
+              flush=True)
+        optimizers = (torch.optim.AdamW([{"params": llm_params, "lr": a.lr},
+                                         {"params": enc_params, "lr": enc_lr}], weight_decay=0.01), None)
     args = TrainingArguments(output_dir=a.out, per_device_train_batch_size=a.bs, per_device_eval_batch_size=a.bs,
                              gradient_accumulation_steps=a.grad_accum, num_train_epochs=a.epochs, max_steps=a.max_steps,
                              learning_rate=a.lr, lr_scheduler_type="cosine", warmup_steps=8, bf16=gpu, use_cpu=not gpu,
@@ -360,8 +392,10 @@ def train(a):
                              gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
                              dataloader_num_workers=0, report_to=[])
     t0 = time.time()
-    trainer = Trainer(model=model, args=args, train_dataset=tr, eval_dataset=va,
-                      data_collator=(collate_voxtral if fam == "voxtral" else collate_fn)(proc))
+    tdrop = getattr(a, "transcript_dropout", 0.0)
+    coll = collate_voxtral(proc) if fam == "voxtral" else collate_fn(proc, transcript_dropout=tdrop)
+    trainer = Trainer(model=model, args=args, train_dataset=tr, eval_dataset=va, data_collator=coll,
+                      optimizers=optimizers)
     trainer.train()
     print(f"best checkpoint {trainer.state.best_model_checkpoint} (eval_loss {trainer.state.best_metric:.4f}) in "
           f"{(time.time() - t0) / 60:.1f} min", flush=True)
@@ -648,6 +682,8 @@ def main():
     bu.add_argument("--order", default="feeling,recipe,response,reading",
                     help="answer field order; recipe right after feeling starts the motion sooner (v2 default)")
     bu.add_argument("--no-transcript", action="store_true", help="the model hears the words itself (v3)")
+    bu.add_argument("--prefer-whisper", action="store_true",
+                    help="use Whisper transcripts (whisper_text / check.jsonl heard) so prompts match live serving")
     bu.add_argument("--distract", type=float, default=0.2,
                     help="share of context-free training examples given unrelated earlier lines (v2 default: 0.2)")
     t = sub.add_parser("train")
@@ -663,7 +699,13 @@ def main():
     t.add_argument("--bs", type=int, default=4)
     t.add_argument("--grad-accum", type=int, default=8)
     t.add_argument("--eval-steps", type=int, default=25)
-    t.add_argument("--encoder-lora", action="store_true", help="LoRA on the audio encoder too")
+    t.add_argument("--encoder-lora", action="store_true", help="LoRA on the entire audio encoder")
+    t.add_argument("--encoder-top-layers", type=int, default=0,
+                   help="adapt only the top N layers of audio_tower (e.g. 6 for natural conversational prosody)")
+    t.add_argument("--encoder-lr", type=float, default=2e-5,
+                   help="learning rate for audio_tower LoRA params (default 2e-5, 5x below LLM --lr)")
+    t.add_argument("--transcript-dropout", type=float, default=0.0,
+                   help="randomly mask the transcript on this share of training steps (e.g. 0.15)")
     t.add_argument("--no-merge", action="store_true", help="save only adapter/ (~0.2 GB) instead of merged/ (~17 GB)")
     dp = sub.add_parser("dpo_pairs")
     dp.add_argument("--dpo", required=True, help="dpo.jsonl from scripts/dpo_from_ratings.py pairs")
