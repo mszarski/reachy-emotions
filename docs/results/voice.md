@@ -491,6 +491,44 @@ v5 against v5-dpo, two answers per item, on 39 held-out items not rated before w
   recipes change, in the direction the rater preferred on v5. The pairs were sampled from v5, so this is
   off-policy; a round of v8 against v8-dpo would confirm it.
 
+### Multimodal DPO and licence-clean conversational speech (2026-12-01)
+
+`v2` reached 91.0% on stage-acted CREMA-D (`eval_tone`) and 68.3% on cloned test lines, but only **46.4%** (and **69.4%**
+physical fit; `sad` 18%) on 329 held-out multi-turn human dialogue turns from **DailyTalk** (CC BY-SA 4.0,
+`conversation_id % 5 == 0` strictly held out, `scripts/conv_audio.py`). Two additions tested:
+
+1. **Multimodal DPO on `Qwen2-Audio` (`audio/student/v2-dpo`, job `6b0e04266c5d61fff1925ea8`, A100, 20 min, \$0.83):**
+   adapter-toggled single-GPU DPO (`scripts/audio_llm.py dpo`, LoRA r16, 3 epochs, lr 1e-5, $\beta=0.1$) on the
+   voiced subset of the 160 human preference pairs. Preference accuracy rose 50% → 90% (loss 0.695 → 0.493); automatic
+   scores held steady while **129 of 255** recipes on cloned lines shifted toward the preferred style.
+2. **Real human conversational training data (`scripts/conv_audio.py` + `scripts/label_respond.py`, Kimi-K3):**
+   1,679 DailyTalk (`conversation_id % 5 != 0`, CC BY-SA 4.0) + 394 spontaneous AMI headset turns (`ihm/train-*`,
+   CC BY 4.0), heard with Whisper-large-v3-turbo + calibrated fp16 WavLM (`job 6b0e057854072e8b7173bec3`, A10G, \$0.19)
+   and distilled with Kimi-K3 (`sft/conv_v1`: 1,508 train, 80 val, 97–100% physical pass), plus 65 unhinted
+   conversational `anxious` turns (`sft/conv_anx`, `job 6b0f344d6c5d61fff193fbb9`, \$0.06).
+   - `v4` (`job 6b0e0c626c5d61fff1926c0c`, trained on the 1,508 conversational turns alone due to a repeated-flag
+     overwrite fixed in `e009811`) jumped held-out real dialogue to 58.5% / 83.5% physical while losing CREMA-D `anxious`.
+   - **`v5` / `v5-dpo`** (`job 6b0f2c0c54072e8b71756de8`, A100): combined 4,238 `v8` + 1,508 conversational = **5,746**
+     examples (2,184 real human recordings), followed by multimodal DPO.
+   - **`v6` / `v6-dpo`** (`job 6b0f36c76c5d61fff194015f`, A100): 5,807 examples (+ `sft/conv_anx`), matching prompts to
+     live Whisper transcripts (`--prefer-whisper`), 15% training transcript dropout (`--transcript-dropout 0.15`), and
+     differential-LR LoRA on the top 6 `audio_tower` layers (`--encoder-top-layers 6 --encoder-lr 2e-5`).
+
+| responder | tone test (300 CREMA-D): UA / phys | cloned lines (255): UA / phys | + distractor context: UA / phys | held-out DailyTalk dialogue (329): UA / phys |
+|---|---|---|---|---|
+| `v2` (previous live) | 91.0% / 97.5% | 68.3% / 88.0% | **67.9%** / **89.1%** | 46.4% / 69.4% (`sad` 18%, `ang` 50%) |
+| `v2-dpo` | 91.0% / 97.5% | 68.2% / 88.0% | 67.3% / 88.6% | 46.6% / 69.4% |
+| `v4-dpo` *(conv-only diagnostic)* | 77.0% / 97.5% | 48.9% / 87.4% | 43.4% / 85.7% | 58.5% / **83.5%** |
+| `v5` | 91.0% / **97.9%** | 69.4% / 89.1% | 66.6% / **89.1%** | **61.0%** / 78.8% |
+| **`v5-dpo` (live)** | **91.3%** / **97.9%** | 69.3% / 88.0% | 66.2% / **89.1%** | 60.8% / 78.8% (`sad` 59%, `ang` 72%, `hap` 76%) |
+| **`v6-dpo`** | 89.7% / 97.1% | **70.0%** / **89.7%** | 66.2% / **89.1%** | 60.9% / 77.6% (`60.1%` w/ Whisper; `sur` 85%, cloned `neu` 78%) |
+
+Paired sign tests against `v2` on the 329 held-out human dialogue turns: **`v5-dpo` wins 54–4 ($p = 3.2 \times 10^{-12}$)**
+and **`v6-dpo` wins 54–3 ($p = 4.3 \times 10^{-13}$)**. `v5-dpo` (`mszarski/reachy-voice:audio/student/v5-dpo`) is now
+served on the live Space because it strictly improves or matches `v2` across tone (**91.3% vs 91.0%**), cloned lines
+(**69.3% vs 68.3%**), and real dialogue (**60.8% vs 46.4%**), while `v6-dpo`'s adapter is kept for side-by-side human
+rating (highest cloned-lines score at **70.0% / 89.7% physical**).
+
 ## Caveats
 
 These models read expressed emotion, not what someone feels, and they vary across speakers, accents and cultures.

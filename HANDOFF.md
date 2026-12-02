@@ -33,8 +33,9 @@ Notes for a fresh Claude session picking up this project, written at the end of 
 **Serving stack:**
 - `deploy/Dockerfile.vllm` (base `vllm/vllm-openai:v0.30.0`) runs `deploy/start.sh`. `start.sh` starts
   `vllm serve` in FP8 for the audio responder, then `python3 -m rmr.server`.
-- **Responder:** audio-native, Qwen2-Audio-7B-Instruct fine-tune **v2** (`mszarski/reachy-voice:audio/student/v2`). It
-  hears the audio directly alongside the Whisper transcript and up to two earlier turns (no WavLM tone line in its prompt).
+- **Responder:** audio-native, Qwen2-Audio-7B-Instruct fine-tune **v5-dpo** (`mszarski/reachy-voice:audio/student/v5-dpo`,
+  trained on `v8` + DailyTalk CC BY-SA 4.0 + AMI CC BY 4.0 conversational turns + multimodal DPO; `v2` kept as fallback).
+  It hears the audio directly alongside the Whisper transcript and up to two earlier turns (no WavLM tone line in its prompt).
 - **Hearing:** Whisper-large-v3-turbo fp16 on GPU (`rmr/voice.py` `ASR_GPU`; Whisper-small is the CPU fallback), plus two
   WavLM tone models in fp16 on GPU (MSP-Podcast) with per-session `Calibration`, running concurrently with vLLM.
 - **Generator:** `hf://mszarski/reachy-motion-generator/generator_v2.pt` (21.8M-param flow-matching transformer).
@@ -47,21 +48,22 @@ Notes for a fresh Claude session picking up this project, written at the end of 
 - An instant reaction (`rmr/react.py`) fires the moment the feeling word is decoded.
 - Mood (`rmr/mood.py`): valence/arousal with a 90 s half-life. It drives idles (`rmr/idle.py` `MOOD_IDLES`) and the
   listening style.
-- Thumbs up/down (`rmr/feedback.py`) push through `CommitScheduler` to the private dataset `mszarski/reachy-feedback`
-  under `live/`.
-- Smooth 0.4 s slerp blending between moves (`visualizer/src/Player.js`).
+- Thumbs up/down (`rmr/feedback.py`) and standalone rating-page votes (`/api/ratings`) push through `CommitScheduler`
+  to the private dataset `mszarski/reachy-feedback` under `live/`.
+- Smooth 0.4 s slerp blending between moves (`visualizer/src/Player.js` and `rmr/robot.py`).
 - A front-on camera with no auto-rotate.
 - A puppeteering page (`/puppet.html`): MediaPipe Face Landmarker → head and antennas. Saved clips go to the same
   feedback dataset.
-- iPhone Safari fixes (commit `1781734`).
+- iPhone Safari fixes + anti-aliased 48→16 kHz mic downsampling (`visualizer/src/Listen.js`).
 
-**Headline numbers (eval_clean, held-out CREMA-D actors).** "Physical" is the share of answers whose motion passes the
-physical check.
+**Headline numbers (eval_clean, held-out CREMA-D actors + held-out DailyTalk dialogues).** "Physical" is the share of answers whose motion passes the physical check.
 
-| responder | tone test (300 real clips): feeling right / physical | cloned test lines (255): right / physical | + unrelated context |
-|---|---|---|---|
-| **audio v2 (live)** | **91.0%** / 97.5% | **68.3%** / 88.0% | **67.9%** / 89.1% |
-| text pipeline (Whisper + tone line → Qwen3-4B student v8-dpo) | 42.3% | 57.8% | |
+| responder | tone test (300 CREMA-D): right / physical | cloned test lines (255): right / physical | + unrelated context | held-out real dialogue (329 DailyTalk): right / physical |
+|---|---|---|---|---|
+| **audio v5-dpo (live)** | **91.3%** / **97.9%** | **69.3%** / 88.0% | 66.2% / **89.1%** | **60.8%** / **78.8%** ($p = 3.2 \times 10^{-12}$ vs v2) |
+| audio v6-dpo (top-6 enc LoRA + Whisper + 15% drop) | 89.7% / 97.1% | **70.0%** / **89.7%** | 66.2% / **89.1%** | **60.9%** / 77.6% ($p = 4.3 \times 10^{-13}$ vs v2) |
+| audio v2 (previous live) | 91.0% / 97.5% | 68.3% / 88.0% | **67.9%** / **89.1%** | 46.4% / 69.4% |
+| text pipeline (Whisper + tone line → Qwen3-4B student v8-dpo) | 42.3% | 57.8% | | |
 
 **Latency on the live L4 (server clock):**
 - Hearing: 180–455 ms.
